@@ -50,6 +50,11 @@ export interface LoadedModel {
   loraFallbackReason?: string;
 }
 
+export interface ChatTurn {
+  role: "user" | "assistant";
+  content: string;
+}
+
 export interface GenerateOpts {
   maxTokens?: number;
   temperature?: number;
@@ -57,6 +62,9 @@ export interface GenerateOpts {
   verify?: boolean;
   useMemory?: boolean;
   lora?: string;
+  history?: ChatTurn[];
+  signal?: AbortSignal;
+  onStage?: (stage: string) => void;
 }
 
 export interface GenerateSummary {

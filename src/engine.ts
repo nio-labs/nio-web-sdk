@@ -157,10 +157,9 @@ export class NioWebEngine implements NioEngine {
     const backend: WebInferenceBackend =
       backendKind === "webgpu" ? this.webGpuBackend : this.wasmBackend;
 
+    const cores = typeof navigator !== "undefined" ? navigator.hardwareConcurrency || 4 : 4;
     const threads =
-      caps.crossOriginIsolated && caps.sharedArrayBuffer
-        ? Math.min(typeof navigator !== "undefined" ? navigator.hardwareConcurrency || 4 : 4, 8)
-        : 1;
+      caps.crossOriginIsolated && caps.sharedArrayBuffer ? Math.min(cores, 8) : 1;
 
     await this.unload();
     await backend.load({
@@ -199,6 +198,7 @@ export class NioWebEngine implements NioEngine {
       throw new Error("No model loaded; call load(tier, lora) first");
     }
 
+    opts?.onStage?.("Preparing prompt & memory...");
     const effectiveOpts = {
       maxTokens: opts?.maxTokens ?? 512,
       temperature: opts?.temperature ?? 0.2,
@@ -233,7 +233,17 @@ export class NioWebEngine implements NioEngine {
       ? "You are Nio Mink (vMicroLM-Growth), created by Nio Labs. Be natural, concise, and accurate."
       : "You are a helpful, concise, accurate Nio AI assistant.";
 
-    const formatted = `<|im_start|>system\n${systemPrompt}<|im_end|>\n<|im_start|>user\n${memBlock}${prompt}<|im_end|>\n<|im_start|>assistant\n`;
+    const recentHistory = (opts?.history ?? []).slice(-3);
+    const historyChatml = recentHistory
+      .filter((t) => t.content.trim().length > 0)
+      .map((t) => {
+        const trimmed = t.content.trim();
+        const capped = trimmed.length > 400 ? `${trimmed.slice(0, 400)}...` : trimmed;
+        return `<|im_start|>${t.role}\n${capped}<|im_end|>\n`;
+      })
+      .join("");
+
+    const formatted = `<|im_start|>system\n${systemPrompt}<|im_end|>\n${historyChatml}<|im_start|>user\n${memBlock}${prompt}<|im_end|>\n<|im_start|>assistant\n`;
 
     let text = await this.activeBackend.generateStream(
       formatted,
@@ -241,6 +251,8 @@ export class NioWebEngine implements NioEngine {
         maxTokens: effectiveOpts.maxTokens,
         temperature: effectiveOpts.temperature,
         topP: effectiveOpts.topP,
+        signal: opts?.signal,
+        onStage: opts?.onStage,
       },
       onToken
     );

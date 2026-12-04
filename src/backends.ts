@@ -18,7 +18,10 @@ export interface WebInferenceBackend {
   }): Promise<void>;
   generateStream(
     prompt: string,
-    opts: Required<Pick<GenerateOpts, "maxTokens" | "temperature" | "topP">>,
+    opts: Required<Pick<GenerateOpts, "maxTokens" | "temperature" | "topP">> & {
+      signal?: AbortSignal;
+      onStage?: (stage: string) => void;
+    },
     onToken: (token: string) => void
   ): Promise<string>;
   unload(): Promise<void>;
@@ -34,6 +37,8 @@ export interface WllamaLike {
     prompt: string,
     opts: {
       nPredict?: number;
+      useCache?: boolean;
+      abortSignal?: AbortSignal;
       sampling?: { temp?: number; top_p?: number };
       onNewToken?: (token: number, piece: Uint8Array, currentText: string) => void;
     }
@@ -76,35 +81,68 @@ export class WasmSimdBackend implements WebInferenceBackend {
     });
     await wllama.loadModel([blob], {
       n_threads: params.threads,
-      n_ctx: 2048,
+      n_ctx: 1024,
+      n_batch: 512,
     });
     this.instance = wllama;
   }
 
   async generateStream(
     prompt: string,
-    opts: Required<Pick<GenerateOpts, "maxTokens" | "temperature" | "topP">>,
+    opts: Required<Pick<GenerateOpts, "maxTokens" | "temperature" | "topP">> & {
+      signal?: AbortSignal;
+      onStage?: (stage: string) => void;
+    },
     onToken: (token: string) => void
   ): Promise<string> {
     if (!this.instance) {
       throw new Error("WasmSimdBackend: model not loaded");
     }
+    opts.onStage?.("Evaluating prompt (prefill)...");
     const decoder = new TextDecoder();
+    const internalAbort = new AbortController();
+    const onExternalAbort = () => internalAbort.abort();
+    opts.signal?.addEventListener("abort", onExternalAbort, { once: true });
+
     let fullText = "";
-    await this.instance.createCompletion(prompt, {
-      nPredict: opts.maxTokens,
-      sampling: {
-        temp: opts.temperature,
-        top_p: opts.topP,
-      },
-      onNewToken: (_token, piece) => {
-        const chunk = decoder.decode(piece, { stream: true });
-        if (chunk) {
-          fullText += chunk;
-          onToken(chunk);
-        }
-      },
-    });
+    let firstToken = true;
+    try {
+      await this.instance.createCompletion(prompt, {
+        nPredict: opts.maxTokens,
+        useCache: true,
+        abortSignal: internalAbort.signal,
+        sampling: {
+          temp: opts.temperature,
+          top_p: opts.topP,
+        },
+        onNewToken: (_token, piece, currentText) => {
+          if (firstToken) {
+            firstToken = false;
+            opts.onStage?.("Streaming tokens...");
+          }
+          if (currentText.slice(-16).includes("<|im_end|>")) {
+            internalAbort.abort();
+            return;
+          }
+          const chunk = decoder.decode(piece, { stream: true });
+          if (chunk) {
+            fullText += chunk;
+            onToken(chunk);
+          }
+        },
+      });
+    } catch (err) {
+      if (!internalAbort.signal.aborted) {
+        throw err;
+      }
+    } finally {
+      opts.signal?.removeEventListener("abort", onExternalAbort);
+    }
+    const tail = decoder.decode();
+    if (tail) {
+      fullText += tail;
+      onToken(tail);
+    }
     return fullText;
   }
 
@@ -129,7 +167,10 @@ export interface WebGpuRunner {
   load(modelId: string, modelBytes: Uint8Array, loraBytes?: Uint8Array): Promise<void>;
   generateStream(
     prompt: string,
-    opts: Required<Pick<GenerateOpts, "maxTokens" | "temperature" | "topP">>,
+    opts: Required<Pick<GenerateOpts, "maxTokens" | "temperature" | "topP">> & {
+      signal?: AbortSignal;
+      onStage?: (stage: string) => void;
+    },
     onToken: (token: string) => void
   ): Promise<string>;
   unload(): Promise<void>;
