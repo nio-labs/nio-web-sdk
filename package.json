@@ -1,0 +1,52 @@
+{
+  "name": "@nio-labs/web-sdk",
+  "version": "0.5.12",
+  "description": "Browser WebAssembly SIMD + WebGPU inference SDK for Nio Orca, Mink, and Owl models",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "src",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test dist/*.test.js"
+  },
+  "peerDependencies": {
+    "@wllama/wllama": ">=2.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@wllama/wllama": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "typescript": "^5.7.0"
+  },
+  "keywords": [
+    "nio-labs",
+    "nio-xs",
+    "orca",
+    "mink",
+    "owl",
+    "webgpu",
+    "wasm",
+    "gguf",
+    "microlm"
+  ],
+  "author": "Nio Labs",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/nio-labs/nio-web-sdk.git"
+  }
+}
