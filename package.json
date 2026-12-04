@@ -45,7 +45,7 @@
     "microlm"
   ],
   "author": "Nio Labs",
-  "license": "BUSL-1.1",
+  "license": "BSL-1.1",
   "repository": {
     "type": "git",
     "url": "https://github.com/nio-labs/nio-web-sdk.git"
