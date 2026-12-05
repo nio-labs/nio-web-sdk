@@ -1,6 +1,6 @@
 {
   "name": "@nio-labs/web-sdk",
-  "version": "0.5.13",
+  "version": "0.5.14",
   "description": "Run quantized 135M to 3B–7B local LLMs directly in the browser via WebGPU + WASM SIMD — fast streaming, tiny RAM footprint, OPFS caching, and LoRA support.",
   "type": "module",
   "main": "./dist/index.js",

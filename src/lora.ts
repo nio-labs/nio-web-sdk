@@ -247,10 +247,11 @@ async function gunzipBytes(gz: Uint8Array): Promise<Uint8Array> {
     throw new Error("DecompressionStream('gzip') is not supported in this runtime");
   }
   const ds = new DecompressionStream("gzip");
+  // Consume ds.readable concurrently with writing so large archives (>highWaterMark) cannot deadlock on backpressure.
+  const abPromise = new Response(ds.readable).arrayBuffer();
   const writer = ds.writable.getWriter();
-  await writer.write(gz as unknown as BufferSource);
-  await writer.close();
-  const ab = await new Response(ds.readable).arrayBuffer();
+  const writePromise = writer.write(gz as unknown as BufferSource).then(() => writer.close());
+  const [ab] = await Promise.all([abPromise, writePromise]);
   return new Uint8Array(ab);
 }
 

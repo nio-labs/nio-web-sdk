@@ -141,3 +141,55 @@ test("parseAnyLora extracts PEFT Safetensors LoRA from .tar.gz archive", async (
   assert.equal(pair.outDim, 3);
   assert.equal(pair.scale, 2);
 });
+
+test("parseAnyLora handles multi-MB .tar.gz without DecompressionStream deadlock", async () => {
+  const cfgBytes = new TextEncoder().encode(JSON.stringify({ r: 8, lora_alpha: 16 }));
+  const n = 512 * 1024; // 2 MB float32 tensor
+  const weights = new Float32Array(n);
+  weights[0] = 1.5;
+  const byteLen = weights.byteLength;
+  const headerJson = new TextEncoder().encode(
+    JSON.stringify({
+      "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight": {
+        dtype: "F32",
+        shape: [8, n / 16],
+        data_offsets: [0, byteLen / 2],
+      },
+      "base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight": {
+        dtype: "F32",
+        shape: [n / 16, 8],
+        data_offsets: [byteLen / 2, byteLen],
+      },
+    })
+  );
+  const stBytes = new Uint8Array(8 + headerJson.byteLength + byteLen);
+  new DataView(stBytes.buffer).setBigUint64(0, BigInt(headerJson.byteLength), true);
+  stBytes.set(headerJson, 8);
+  stBytes.set(new Uint8Array(weights.buffer), 8 + headerJson.byteLength);
+
+  function tarEntry(name: string, content: Uint8Array): Uint8Array {
+    const pad = (512 - (content.byteLength % 512)) % 512;
+    const out = new Uint8Array(512 + content.byteLength + pad);
+    out.set(new TextEncoder().encode(name), 0);
+    out.set(new TextEncoder().encode(content.byteLength.toString(8).padStart(11, "0")), 124);
+    out[156] = 48;
+    out.set(content, 512);
+    return out;
+  }
+
+  const e1 = tarEntry("folio-encyclopedia/adapter_config.json", cfgBytes);
+  const e2 = tarEntry("folio-encyclopedia/adapter_model.safetensors", stBytes);
+  const tar = new Uint8Array(e1.byteLength + e2.byteLength + 1024);
+  tar.set(e1, 0);
+  tar.set(e2, e1.byteLength);
+
+  const cs = new CompressionStream("gzip");
+  const abPromise = new Response(cs.readable).arrayBuffer();
+  const writer = cs.writable.getWriter();
+  await Promise.all([abPromise, writer.write(tar).then(() => writer.close())]);
+  const gz = new Uint8Array(await abPromise);
+
+  const parsed = await parseAnyLora(gz);
+  assert.equal(parsed.alpha, 16);
+  assert.ok(parsed.pairs.get("blk.0.attn_q.weight"));
+});
