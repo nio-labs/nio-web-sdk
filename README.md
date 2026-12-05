@@ -78,7 +78,7 @@ await engine.unload();
 | **Orca** | `orca-xs`, `orca-s`, `orca-nano`, `orca-mini`, `orca-omni`, `orca-pack` | ~300 MB – 2.4 GB | Multi-pod coding, reasoning & Q&A (1 pod resident at a time) |
 | **Mink** | `mink-xs`, `mink-s`, `mink-1.5b`, `mink-pro-3b` | ~334 MB – 2.8 GB | Fast chat, memory recall, self-healing code |
 | **Owl + Folios** | `owl-xs`, `owl`, `owl-folios` | ~250 MB – 600 MB | World knowledge, storytelling, finance/analyst personas |
-| **Companions** | `viper`, `skate`, `manta`, `beluga`, `blue`, `cheetah`, `tiger`, `fox`, `rabbit` | ~200 MB – 2.9 GB | Dedicated 100M–3B specialists (shell, systems, 3B coding) |
+| **Companions** | `cheetah`, `tiger`, `fox`, `rabbit`, `beluga`, `blue` | ~1.1 GB – 2.9 GB | Terra (1.5B–3B coding/reasoning) & Marine (`beluga`, `blue`) specialists |
 
 You can also pass your own `catalog` array to `new NioWebEngine({ catalog })` to load **any custom quantized `.gguf` model up to 3B–7B** (within your browser's `maxStorageBufferBindingSize` / WebGPU VRAM budget).
 

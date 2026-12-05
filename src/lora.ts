@@ -96,3 +96,212 @@ export function parseGgufLora(bytes: Uint8Array, defaultAlpha = 16.0): ParsedLor
 
   return { alpha: defaultAlpha, pairs };
 }
+
+function bf16BitsToF32(bits: number): number {
+  const buf = new ArrayBuffer(4);
+  const view = new DataView(buf);
+  view.setUint32(0, bits << 16, true);
+  return view.getFloat32(0, true);
+}
+
+function safetensorsToF32(slice: Uint8Array, dtype: string, numel: number): Float32Array {
+  const out = new Float32Array(numel);
+  const view = new DataView(slice.buffer, slice.byteOffset, slice.byteLength);
+  if (dtype === "F32") {
+    for (let i = 0; i < numel; i++) out[i] = view.getFloat32(i * 4, true);
+    return out;
+  }
+  if (dtype === "F16") {
+    for (let i = 0; i < numel; i++) out[i] = f16BitsToF32(view.getUint16(i * 2, true));
+    return out;
+  }
+  if (dtype === "BF16") {
+    for (let i = 0; i < numel; i++) out[i] = bf16BitsToF32(view.getUint16(i * 2, true));
+    return out;
+  }
+  throw new Error(`Unsupported Safetensors LoRA dtype '${dtype}'`);
+}
+
+function mapPeftTargetToGguf(peftPrefix: string): string | null {
+  const m = peftPrefix.match(
+    /layers\.(\d+)\.(?:self_attn|attn)\.(q_proj|k_proj|v_proj|o_proj)|layers\.(\d+)\.mlp\.(gate_proj|up_proj|down_proj)/
+  );
+  if (!m) return null;
+  if (m[1] && m[2]) {
+    const layer = m[1];
+    const map: Record<string, string> = {
+      q_proj: "attn_q.weight",
+      k_proj: "attn_k.weight",
+      v_proj: "attn_v.weight",
+      o_proj: "attn_output.weight",
+    };
+    return `blk.${layer}.${map[m[2]]}`;
+  }
+  if (m[3] && m[4]) {
+    const layer = m[3];
+    const map: Record<string, string> = {
+      gate_proj: "ffn_gate.weight",
+      up_proj: "ffn_up.weight",
+      down_proj: "ffn_down.weight",
+    };
+    return `blk.${layer}.${map[m[4]]}`;
+  }
+  return null;
+}
+
+export function parsePeftSafetensorsLora(
+  safetensorsBytes: Uint8Array,
+  adapterConfigBytes?: Uint8Array,
+  defaultAlpha = 16.0
+): ParsedLoraAdapter {
+  let alpha = defaultAlpha;
+  let cfgRank: number | undefined;
+  if (adapterConfigBytes && adapterConfigBytes.byteLength > 0) {
+    try {
+      const cfg = JSON.parse(new TextDecoder().decode(adapterConfigBytes)) as {
+        lora_alpha?: number;
+        r?: number;
+      };
+      if (typeof cfg.lora_alpha === "number") alpha = cfg.lora_alpha;
+      if (typeof cfg.r === "number" && cfg.r > 0) cfgRank = cfg.r;
+    } catch {
+      // Ignore malformed adapter_config.json
+    }
+  }
+
+  const view = new DataView(
+    safetensorsBytes.buffer,
+    safetensorsBytes.byteOffset,
+    safetensorsBytes.byteLength
+  );
+  const headerLen = Number(view.getBigUint64(0, true));
+  const headerStart = 8;
+  const dataStart = headerStart + headerLen;
+  const headerJson = new TextDecoder().decode(
+    safetensorsBytes.subarray(headerStart, dataStart)
+  );
+  const header = JSON.parse(headerJson) as Record<
+    string,
+    { dtype?: string; shape?: number[]; data_offsets?: [number, number] }
+  >;
+
+  const rawEntries = new Map<
+    string,
+    { a?: { dtype: string; shape: number[]; offsets: [number, number] }; b?: { dtype: string; shape: number[]; offsets: [number, number] } }
+  >();
+
+  for (const [name, meta] of Object.entries(header)) {
+    if (name === "__metadata__" || !meta.dtype || !meta.shape || !meta.data_offsets) continue;
+    if (name.endsWith(".lora_A.weight") || name.endsWith(".lora_A.default.weight")) {
+      const prefix = name.replace(/\.lora_A(?:\.default)?\.weight$/, "");
+      const cur = rawEntries.get(prefix) ?? {};
+      cur.a = { dtype: meta.dtype, shape: meta.shape, offsets: meta.data_offsets };
+      rawEntries.set(prefix, cur);
+    } else if (name.endsWith(".lora_B.weight") || name.endsWith(".lora_B.default.weight")) {
+      const prefix = name.replace(/\.lora_B(?:\.default)?\.weight$/, "");
+      const cur = rawEntries.get(prefix) ?? {};
+      cur.b = { dtype: meta.dtype, shape: meta.shape, offsets: meta.data_offsets };
+      rawEntries.set(prefix, cur);
+    }
+  }
+
+  const pairs = new Map<string, LoraPair>();
+  for (const [prefix, ab] of rawEntries.entries()) {
+    if (!ab.a || !ab.b) continue;
+    const targetTensor = mapPeftTargetToGguf(prefix);
+    if (!targetTensor) continue;
+
+    // PEFT: lora_A is [rank, inDim], lora_B is [outDim, rank]
+    const rank = ab.a.shape[0] ?? cfgRank ?? 0;
+    const inDim = ab.a.shape[1] ?? 0;
+    const outDim = ab.b.shape[0] ?? 0;
+    const bRank = ab.b.shape[1] ?? 0;
+    if (rank === 0 || inDim === 0 || outDim === 0 || bRank !== rank) continue;
+
+    const aSlice = safetensorsBytes.subarray(
+      dataStart + ab.a.offsets[0],
+      dataStart + ab.a.offsets[1]
+    );
+    const bSlice = safetensorsBytes.subarray(
+      dataStart + ab.b.offsets[0],
+      dataStart + ab.b.offsets[1]
+    );
+    const aF32 = safetensorsToF32(aSlice, ab.a.dtype, rank * inDim);
+    const bF32 = safetensorsToF32(bSlice, ab.b.dtype, outDim * rank);
+    pairs.set(targetTensor, {
+      targetTensor,
+      inDim,
+      outDim,
+      rank,
+      scale: alpha / rank,
+      aF32,
+      bF32,
+    });
+  }
+
+  return { alpha, pairs };
+}
+
+async function gunzipBytes(gz: Uint8Array): Promise<Uint8Array> {
+  if (typeof DecompressionStream === "undefined") {
+    throw new Error("DecompressionStream('gzip') is not supported in this runtime");
+  }
+  const ds = new DecompressionStream("gzip");
+  const writer = ds.writable.getWriter();
+  await writer.write(gz as unknown as BufferSource);
+  await writer.close();
+  const ab = await new Response(ds.readable).arrayBuffer();
+  return new Uint8Array(ab);
+}
+
+export function extractTarEntries(tar: Uint8Array): Map<string, Uint8Array> {
+  const files = new Map<string, Uint8Array>();
+  const dec = new TextDecoder();
+  let offset = 0;
+  while (offset + 512 <= tar.byteLength) {
+    const hdr = tar.subarray(offset, offset + 512);
+    let allZero = true;
+    for (let i = 0; i < 512; i++) {
+      if (hdr[i] !== 0) {
+        allZero = false;
+        break;
+      }
+    }
+    if (allZero) break;
+
+    const rawName = dec.decode(hdr.subarray(0, 100)).replace(/\0.*$/, "");
+    const sizeStr = dec.decode(hdr.subarray(124, 136)).replace(/\0.*$/, "").trim();
+    const size = parseInt(sizeStr || "0", 8) || 0;
+    const typeFlag = hdr[156];
+    offset += 512;
+    if (size > 0 && (typeFlag === 0 || typeFlag === 48)) {
+      files.set(rawName, tar.subarray(offset, offset + size));
+    }
+    offset += Math.ceil(size / 512) * 512;
+  }
+  return files;
+}
+
+/**
+ * Parses GGUF LoRA, `.tar.gz` PEFT Safetensors LoRA (e.g. Owl Folios), or raw Safetensors LoRA.
+ */
+export async function parseAnyLora(bytes: Uint8Array, defaultAlpha = 16.0): Promise<ParsedLoraAdapter> {
+  if (bytes.byteLength >= 4 && bytes[0] === 0x47 && bytes[1] === 0x47 && bytes[2] === 0x55 && bytes[3] === 0x46) {
+    return parseGgufLora(bytes, defaultAlpha);
+  }
+  if (bytes.byteLength >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) {
+    const tar = await gunzipBytes(bytes);
+    const files = extractTarEntries(tar);
+    let stBytes: Uint8Array | undefined;
+    let cfgBytes: Uint8Array | undefined;
+    for (const [name, content] of files.entries()) {
+      if (name.endsWith("adapter_model.safetensors")) stBytes = content;
+      else if (name.endsWith("adapter_config.json")) cfgBytes = content;
+    }
+    if (!stBytes) {
+      throw new Error("No adapter_model.safetensors found inside .tar.gz LoRA archive");
+    }
+    return parsePeftSafetensorsLora(stBytes, cfgBytes, defaultAlpha);
+  }
+  return parsePeftSafetensorsLora(bytes, undefined, defaultAlpha);
+}

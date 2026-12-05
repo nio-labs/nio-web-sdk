@@ -2,12 +2,14 @@ import { ORCA_PODS } from "./orca_pods.js";
 import { OWL_FOLIOS } from "./owl_folios.js";
 import type { ArtifactSpec, CatalogEntry } from "./types.js";
 
-const GH_BASE = "https://github.com/nio-labs/nio-xs-models/releases/latest/download";
+const GH_RELEASES = "https://github.com/nio-labs/nio-xs-models/releases/download";
 
 function makeOrcaFleet(
+  leadTag: string,
   leadId: string,
   leadFilename: string,
   leadMb: number,
+  podTag: string,
   podPrefix: string,
   podSizeLabel: string,
   podMb: number
@@ -16,7 +18,7 @@ function makeOrcaFleet(
     {
       id: leadId,
       filename: leadFilename,
-      url: `${GH_BASE}/${leadFilename}`,
+      url: `${GH_RELEASES}/${leadTag}/${leadFilename}`,
       sha256: "",
       sizeBytes: leadMb * 1024 * 1024,
     },
@@ -26,7 +28,7 @@ function makeOrcaFleet(
     list.push({
       id: `${podPrefix}-${pod}-${podSizeLabel}`,
       filename,
-      url: `${GH_BASE}/${filename}`,
+      url: `${GH_RELEASES}/${podTag}/${filename}`,
       sha256: "",
       sizeBytes: podMb * 1024 * 1024,
     });
@@ -51,9 +53,11 @@ export const DEFAULT_WEB_CATALOG: Omit<CatalogEntry, "installed">[] = [
     description:
       "Ultra-light 135M sequential micro-pod fleet (1 Lead + 12 specialist pods); ~300 MB active RAM.",
     artifacts: makeOrcaFleet(
+      "v0.9.2",
       "orca-xs-lead-135m",
       "orca-xs-lead-135m-q4_k_m.gguf",
       95,
+      "v0.9.2",
       "orca-xs",
       "135m",
       95
@@ -70,9 +74,11 @@ export const DEFAULT_WEB_CATALOG: Omit<CatalogEntry, "installed">[] = [
     preferredWebBackend: "wasm-simd",
     description: "135M fast router Lead paired with 12×0.5B Nano specialist pods.",
     artifacts: makeOrcaFleet(
+      "v0.9.2",
       "orca-xs-lead-135m",
       "orca-xs-lead-135m-q4_k_m.gguf",
       95,
+      "v0.6.0",
       "orca-nano",
       "0.5b",
       380
@@ -89,9 +95,11 @@ export const DEFAULT_WEB_CATALOG: Omit<CatalogEntry, "installed">[] = [
     preferredWebBackend: "webgpu",
     description: "0.5B Q4_K_M Lead + 12 specialist compiler & reasoning pods.",
     artifacts: makeOrcaFleet(
+      "v0.6.0",
       "orca-nano-lead-0.5b",
       "orca-nano-lead-0.5b-q4_k_m.gguf",
       380,
+      "v0.6.0",
       "orca-nano",
       "0.5b",
       380
@@ -108,11 +116,13 @@ export const DEFAULT_WEB_CATALOG: Omit<CatalogEntry, "installed">[] = [
     preferredWebBackend: "webgpu",
     description: "1.5B Q4_K_M Lead + 12 specialist coding & reasoning pods (Desktop WebGPU).",
     artifacts: makeOrcaFleet(
-      "orca-mini-lead-1.5b",
-      "orca-mini-lead-1.5b-q4_k_m.gguf",
+      "v0.6.0",
+      "orca-lead-1.5b",
+      "orca-lead-1.5b-q4_k_m.gguf",
       940,
-      "orca-mini",
-      "1.5b",
+      "v0.6.0",
+      "orca",
+      "1-5b",
       940
     ),
   },
@@ -127,11 +137,13 @@ export const DEFAULT_WEB_CATALOG: Omit<CatalogEntry, "installed">[] = [
     preferredWebBackend: "webgpu",
     description: "Hybrid 0.5B fast Lead router + 12×1.5B heavy escalation pods.",
     artifacts: makeOrcaFleet(
+      "v0.6.0",
       "orca-nano-lead-0.5b",
       "orca-nano-lead-0.5b-q4_k_m.gguf",
       380,
-      "orca-mini",
-      "1.5b",
+      "v0.6.0",
+      "orca",
+      "1-5b",
       940
     ),
   },
@@ -146,9 +158,11 @@ export const DEFAULT_WEB_CATALOG: Omit<CatalogEntry, "installed">[] = [
     preferredWebBackend: "webgpu",
     description: "Mixture-of-Agents fleet: 1.5B Lead orchestrating 12×0.5B specialist pods.",
     artifacts: makeOrcaFleet(
-      "orca-mini-lead-1.5b",
-      "orca-mini-lead-1.5b-q4_k_m.gguf",
+      "v0.6.0",
+      "orca-lead-1.5b",
+      "orca-lead-1.5b-q4_k_m.gguf",
       940,
+      "v0.6.0",
       "orca-nano",
       "0.5b",
       380
@@ -168,7 +182,7 @@ export const DEFAULT_WEB_CATALOG: Omit<CatalogEntry, "installed">[] = [
       {
         id: "mink-xs-scout-135m",
         filename: "mink-xs-scout-135m-q4_k_m.gguf",
-        url: `${GH_BASE}/mink-xs-scout-135m-q4_k_m.gguf`,
+        url: `${GH_RELEASES}/v0.7.0/mink-xs-scout-135m-q4_k_m.gguf`,
         sha256: "",
         sizeBytes: 85 * 1024 * 1024,
       },
@@ -188,7 +202,7 @@ export const DEFAULT_WEB_CATALOG: Omit<CatalogEntry, "installed">[] = [
       {
         id: "mink-s-reflex-0.5b",
         filename: "mink-s-reflex-0.5b-iq3_xxs.gguf",
-        url: `${GH_BASE}/mink-s-reflex-0.5b-iq3_xxs.gguf`,
+        url: `${GH_RELEASES}/v0.7.0/mink-s-reflex-0.5b-iq3_xxs.gguf`,
         sha256: "",
         sizeBytes: 280 * 1024 * 1024,
       },
@@ -209,14 +223,14 @@ export const DEFAULT_WEB_CATALOG: Omit<CatalogEntry, "installed">[] = [
       {
         id: "mink-scout-0.5b",
         filename: "mink-scout-0.5b-q4_k_m.gguf",
-        url: `${GH_BASE}/mink-scout-0.5b-q4_k_m.gguf`,
+        url: `${GH_RELEASES}/v0.7.0/mink-scout-0.5b-q4_k_m.gguf`,
         sha256: "",
         sizeBytes: 380 * 1024 * 1024,
       },
       {
         id: "mink-builder-1.5b",
         filename: "mink-builder-1.5b-q4_k_m.gguf",
-        url: `${GH_BASE}/mink-builder-1.5b-q4_k_m.gguf`,
+        url: `${GH_RELEASES}/v0.7.0/mink-builder-1.5b-q4_k_m.gguf`,
         sha256: "",
         sizeBytes: 940 * 1024 * 1024,
       },
@@ -236,7 +250,7 @@ export const DEFAULT_WEB_CATALOG: Omit<CatalogEntry, "installed">[] = [
       {
         id: "mink-pro-3b",
         filename: "mink-pro-3b-q4_k_m.gguf",
-        url: `${GH_BASE}/mink-pro-3b-q4_k_m.gguf`,
+        url: `${GH_RELEASES}/v0.7.0/mink-pro-3b-q4_k_m.gguf`,
         sha256: "",
         sizeBytes: 1950 * 1024 * 1024,
       },
@@ -244,142 +258,56 @@ export const DEFAULT_WEB_CATALOG: Omit<CatalogEntry, "installed">[] = [
   },
   {
     id: "owl-xs",
-    name: "Owl XS (135M Atlas)",
+    name: "Owl XS (135M Atlas + 6 Folios)",
     family: "owl",
-    approxSizeMb: 85,
+    approxSizeMb: 120,
     recommendedRamMb: 250,
     webCompatible: true,
     mobileCompatible: true,
     preferredWebBackend: "wasm-simd",
-    description: "135M edge encyclopedic & storytelling companion.",
+    description: "135M edge encyclopedic & storytelling companion with all 6 Owl Folios.",
     artifacts: [
       {
         id: "owl-xs-135m",
         filename: "owl-xs-135m-q4_k_m.gguf",
-        url: `${GH_BASE}/owl-xs-135m-q4_k_m.gguf`,
+        url: `${GH_RELEASES}/v0.8.0/owl-xs-135m-q4_k_m.gguf`,
         sha256: "",
         sizeBytes: 85 * 1024 * 1024,
       },
+      ...OWL_FOLIOS.map((folio) => ({
+        id: `owl-xs-135m.${folio}`,
+        filename: `owl-xs-135m.${folio}.tar.gz`,
+        url: `${GH_RELEASES}/v0.8.0/owl-xs-135m.${folio}.tar.gz`,
+        sha256: "",
+        sizeBytes: 6 * 1024 * 1024,
+      })),
     ],
   },
   {
     id: "owl",
-    name: "Owl (0.5B Atlas)",
+    name: "Owl (0.5B Atlas + 6 Folios)",
     family: "owl",
-    approxSizeMb: 350,
+    approxSizeMb: 398,
     recommendedRamMb: 600,
     webCompatible: true,
     mobileCompatible: true,
     preferredWebBackend: "wasm-simd",
-    description: "0.5B encyclopedic world-knowledge & CSV/Math guard companion.",
+    description: "0.5B encyclopedic world-knowledge & storytelling companion with all 6 Owl Folios.",
     artifacts: [
       {
         id: "owl-0.5b",
         filename: "owl-0.5b-q4_k_m.gguf",
-        url: `${GH_BASE}/owl-0.5b-q4_k_m.gguf`,
+        url: `${GH_RELEASES}/v0.9.3/owl-0.5b-q4_k_m.gguf`,
         sha256: "",
         sizeBytes: 350 * 1024 * 1024,
       },
-    ],
-  },
-  {
-    id: "viper",
-    name: "Viper (100M Terminal Striker)",
-    family: "companion",
-    approxSizeMb: 62,
-    recommendedRamMb: 200,
-    webCompatible: true,
-    mobileCompatible: true,
-    preferredWebBackend: "wasm-simd",
-    description: "Tactical terminal striker (Q4_0, 62 MB) for fast shell & CLI hints.",
-    artifacts: [
-      {
-        id: "viper",
-        filename: "viper.Q4_0.gguf",
-        url: "https://github.com/nio-labs/nio-xs-models/releases/download/v0.1.0/viper.Q4_0.gguf",
-        sha256: "58633aa691b80840dc85586cf2cb8616deff480c64ddf406bf848db749ecc3d4",
-        sizeBytes: 64_684_160,
-      },
-    ],
-  },
-  {
-    id: "skate",
-    name: "Skate (135M Ambient Companion)",
-    family: "companion",
-    approxSizeMb: 83,
-    recommendedRamMb: 240,
-    webCompatible: true,
-    mobileCompatible: true,
-    preferredWebBackend: "webgpu",
-    description: "SmolLM2-135M ambient desk companion for quick local Q&A.",
-    artifacts: [
-      {
-        id: "skate",
-        filename: "skate.vmicrolm-vector.gguf",
-        url: "https://github.com/nio-labs/nio-xs-models/releases/download/v0.2.6/skate.vmicrolm-vector.gguf",
-        sha256: "a00921dca072e640bb1f9730a95e3d88ed843cba3dd0a5648a6fd5e3e9e3d86b",
-        sizeBytes: 86_957_792,
-      },
-    ],
-  },
-  {
-    id: "manta",
-    name: "Manta (0.5B Systems Guru)",
-    family: "companion",
-    approxSizeMb: 318,
-    recommendedRamMb: 640,
-    webCompatible: true,
-    mobileCompatible: true,
-    preferredWebBackend: "webgpu",
-    description: "Qwen2.5-0.5B systems guru & DAG architect companion.",
-    artifacts: [
-      {
-        id: "manta",
-        filename: "manta.vmicrolm-vector.gguf",
-        url: "https://github.com/nio-labs/nio-xs-models/releases/download/v0.2.7/manta.vmicrolm-vector.gguf",
-        sha256: "fa981bab81c7cb32a7072dfd193f1e03f988eb800d7e6773a03b69c861d452a5",
-        sizeBytes: 333_360_320,
-      },
-    ],
-  },
-  {
-    id: "beluga",
-    name: "Beluga (1.5B Lead Architect)",
-    family: "companion",
-    approxSizeMb: 610,
-    recommendedRamMb: 1100,
-    webCompatible: true,
-    mobileCompatible: false,
-    preferredWebBackend: "webgpu",
-    description: "Qwen2.5-1.5B sovereign lead architect (v-µLM Companion).",
-    artifacts: [
-      {
-        id: "beluga",
-        filename: "beluga.vmicrolm-vector.gguf",
-        url: "https://github.com/nio-labs/nio-xs-models/releases/download/v0.3.0/beluga.vmicrolm-vector.gguf",
-        sha256: "d2d4642d36b907c8658301208e8cd4ab3c6d72051a37a780ebc35a56ff83d5ba",
-        sizeBytes: 639_362_560,
-      },
-    ],
-  },
-  {
-    id: "blue",
-    name: "Blue (Phi-3.5 Reflex Lead)",
-    family: "companion",
-    approxSizeMb: 1430,
-    recommendedRamMb: 2100,
-    webCompatible: true,
-    mobileCompatible: false,
-    preferredWebBackend: "webgpu",
-    description: "Phi-3.5-mini-instruct sovereign reflex lead (Desktop WebGPU).",
-    artifacts: [
-      {
-        id: "blue",
-        filename: "blue.vmicrolm-reflex.gguf",
-        url: "https://github.com/nio-labs/nio-xs-models/releases/download/v0.3.1/blue.vmicrolm-reflex.gguf",
-        sha256: "6b673f5a2ed71eced7b6cc947beccf3cf3f669eb25d6e6233c48e47e11e9bb32",
-        sizeBytes: 1_499_437_216,
-      },
+      ...OWL_FOLIOS.map((folio) => ({
+        id: `owl-0.5b.${folio}`,
+        filename: `owl-0.5b.${folio}.tar.gz`,
+        url: `${GH_RELEASES}/v0.8.0/owl-0.5b.${folio}.tar.gz`,
+        sha256: "",
+        sizeBytes: 8 * 1024 * 1024,
+      })),
     ],
   },
   {
@@ -463,6 +391,46 @@ export const DEFAULT_WEB_CATALOG: Omit<CatalogEntry, "installed">[] = [
     ],
   },
   {
+    id: "beluga",
+    name: "Beluga (1.5B Lead Architect)",
+    family: "companion",
+    approxSizeMb: 610,
+    recommendedRamMb: 1100,
+    webCompatible: true,
+    mobileCompatible: false,
+    preferredWebBackend: "webgpu",
+    description: "Qwen2.5-1.5B sovereign lead architect (v-µLM Companion).",
+    artifacts: [
+      {
+        id: "beluga",
+        filename: "beluga.vmicrolm-vector.gguf",
+        url: "https://github.com/nio-labs/nio-xs-models/releases/download/v0.3.0/beluga.vmicrolm-vector.gguf",
+        sha256: "d2d4642d36b907c8658301208e8cd4ab3c6d72051a37a780ebc35a56ff83d5ba",
+        sizeBytes: 639_362_560,
+      },
+    ],
+  },
+  {
+    id: "blue",
+    name: "Blue (Phi-3.5 Reflex Lead)",
+    family: "companion",
+    approxSizeMb: 1430,
+    recommendedRamMb: 2100,
+    webCompatible: true,
+    mobileCompatible: false,
+    preferredWebBackend: "webgpu",
+    description: "Phi-3.5-mini-instruct sovereign reflex lead (Desktop WebGPU).",
+    artifacts: [
+      {
+        id: "blue",
+        filename: "blue.vmicrolm-reflex.gguf",
+        url: "https://github.com/nio-labs/nio-xs-models/releases/download/v0.3.1/blue.vmicrolm-reflex.gguf",
+        sha256: "6b673f5a2ed71eced7b6cc947beccf3cf3f669eb25d6e6233c48e47e11e9bb32",
+        sizeBytes: 1_499_437_216,
+      },
+    ],
+  },
+  {
     id: "owl-folios",
     name: "Owl Folio Pack (6 Personas)",
     family: "lora_bundle",
@@ -495,14 +463,14 @@ export const DEFAULT_WEB_CATALOG: Omit<CatalogEntry, "installed">[] = [
       {
         id: "mink-lora-python-async",
         filename: "mink-lora-python-async.gguf",
-        url: `${GH_BASE}/mink-lora-python-async.gguf`,
+        url: `${GH_RELEASES}/v0.6.3/mink-lora-python-async.gguf`,
         sha256: "",
         sizeBytes: 6 * 1024 * 1024,
       },
       {
         id: "mink-lora-rust",
         filename: "mink-lora-rust.gguf",
-        url: `${GH_BASE}/mink-lora-rust.gguf`,
+        url: `${GH_RELEASES}/v0.6.3/mink-lora-rust.gguf`,
         sha256: "",
         sizeBytes: 6 * 1024 * 1024,
       },

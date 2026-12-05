@@ -13,14 +13,23 @@ import {
   type GgufModelConfig,
   type GgufTensorMeta,
 } from "./gguf_parser.js";
-import { parseGgufLora, type ParsedLoraAdapter } from "./lora.js";
+import { parseAnyLora, type ParsedLoraAdapter } from "./lora.js";
 import type { GenerateOpts } from "./types.js";
 import {
   SHADER_ADD_VEC,
+  SHADER_ADD_VEC_BATCH,
   SHADER_ARGMAX_STAGE1,
   SHADER_ARGMAX_STAGE2,
+  SHADER_BIAS_ADD_BATCH,
   SHADER_GQA_ATTENTION,
+  SHADER_GQA_ATTENTION_BATCH,
   SHADER_LORA_DELTA,
+  SHADER_LORA_DELTA_BATCH,
+  SHADER_MATMUL_IQ4_NL_BATCH,
+  SHADER_MATMUL_Q4_K_BATCH,
+  SHADER_MATMUL_Q5_0_BATCH,
+  SHADER_MATMUL_Q6_K_BATCH,
+  SHADER_MATMUL_Q8_0_BATCH,
   SHADER_MATVEC_IQ3_XXS,
   SHADER_MATVEC_IQ4_NL,
   SHADER_MATVEC_Q4_K,
@@ -29,8 +38,11 @@ import {
   SHADER_MATVEC_Q8_0,
   SHADER_REPEAT_PENALTY,
   SHADER_RMSNORM,
+  SHADER_RMSNORM_BATCH,
   SHADER_ROPE_AND_CACHE,
+  SHADER_ROPE_AND_CACHE_BATCH,
   SHADER_SWIGLU,
+  SHADER_SWIGLU_BATCH,
 } from "./webgpu_shaders.js";
 
 // Minimal WebGPU structural types (avoids requiring `@webgpu/types` in downstream TS configs)
@@ -88,6 +100,7 @@ const GPU_USAGE_UNIFORM = 0x0040;
 const GPU_USAGE_STORAGE = 0x0080;
 
 const MAX_CTX = 1024;
+const PREFILL_CHUNK = 64;
 
 interface UploadedTensor {
   meta: GgufTensorMeta;
@@ -97,6 +110,23 @@ interface UploadedTensor {
 interface MatvecBinding {
   pipeline: GpuComputePipelineLike;
   bg: GpuBindGroupLike;
+  wgCount: number;
+}
+
+interface BatchMatmulBinding {
+  pipeline: GpuComputePipelineLike;
+  bg: GpuBindGroupLike;
+  wgX: number;
+  wgY: number;
+}
+
+interface BatchLoraBinding {
+  bg: GpuBindGroupLike;
+  uBuf: GpuBufferLike;
+  inDim: number;
+  outDim: number;
+  rank: number;
+  scale: number;
   wgCount: number;
 }
 
@@ -127,6 +157,28 @@ interface LayerBindings {
   gateLora?: LoraBinding;
   upLora?: LoraBinding;
   downLora?: LoraBinding;
+  // Batched prefill bindings (null if model uses unsupported batch quant e.g. IQ3_XXS)
+  batchAttnNormBg?: GpuBindGroupLike;
+  qBatch?: BatchMatmulBinding;
+  kBatch?: BatchMatmulBinding;
+  vBatch?: BatchMatmulBinding;
+  qBatchLora?: BatchLoraBinding;
+  kBatchLora?: BatchLoraBinding;
+  vBatchLora?: BatchLoraBinding;
+  qBatchBiasBg?: GpuBindGroupLike;
+  kBatchBiasBg?: GpuBindGroupLike;
+  vBatchBiasBg?: GpuBindGroupLike;
+  batchRopeBg?: GpuBindGroupLike;
+  batchAttBg?: GpuBindGroupLike;
+  oBatch?: BatchMatmulBinding;
+  oBatchLora?: BatchLoraBinding;
+  batchFfnNormBg?: GpuBindGroupLike;
+  gateBatch?: BatchMatmulBinding;
+  upBatch?: BatchMatmulBinding;
+  downBatch?: BatchMatmulBinding;
+  gateBatchLora?: BatchLoraBinding;
+  upBatchLora?: BatchLoraBinding;
+  downBatchLora?: BatchLoraBinding;
 }
 
 function f16ToF32(bits: number): number {
@@ -290,6 +342,30 @@ export class NioWebGpuRunner implements WebGpuRunner {
   private ropeUniformBuf!: GpuBufferLike;
   private attUniformBuf!: GpuBufferLike;
 
+  // Batched prefill buffers
+  private canBatchPrefill = false;
+  private xBatchBuf!: GpuBufferLike;
+  private xbBatchBuf!: GpuBufferLike;
+  private xb2BatchBuf!: GpuBufferLike;
+  private qBatchBuf!: GpuBufferLike;
+  private kBatchBuf!: GpuBufferLike;
+  private vBatchBuf!: GpuBufferLike;
+  private hbBatchBuf!: GpuBufferLike;
+  private hb2BatchBuf!: GpuBufferLike;
+  private addBatchUniformBuf!: GpuBufferLike;
+  private swigluBatchUniformBuf!: GpuBufferLike;
+  private qBiasBatchUniformBuf!: GpuBufferLike;
+  private kvBiasBatchUniformBuf!: GpuBufferLike;
+  private ropeBatchUniformBuf!: GpuBufferLike;
+  private attBatchUniformBuf!: GpuBufferLike;
+  private addXbToXBatchBg!: GpuBindGroupLike;
+  private swigluBatchBg!: GpuBindGroupLike;
+  private batchShapeUniforms = new Map<
+    string,
+    { buf: GpuBufferLike; rows: number; blocksPerRow: number; cols: number }
+  >();
+
+  private pipelinesReady = false;
   private pRmsNorm!: GpuComputePipelineLike;
   private pAddVec!: GpuComputePipelineLike;
   private pSwiglu!: GpuComputePipelineLike;
@@ -300,7 +376,16 @@ export class NioWebGpuRunner implements WebGpuRunner {
   private pArgmax1!: GpuComputePipelineLike;
   private pArgmax2!: GpuComputePipelineLike;
 
+  private pRmsNormBatch!: GpuComputePipelineLike;
+  private pAddVecBatch!: GpuComputePipelineLike;
+  private pBiasAddBatch!: GpuComputePipelineLike;
+  private pSwigluBatch!: GpuComputePipelineLike;
+  private pRopeBatch!: GpuComputePipelineLike;
+  private pAttBatch!: GpuComputePipelineLike;
+  private pLoraBatch!: GpuComputePipelineLike;
+
   private matvecPipelines = new Map<number, GpuComputePipelineLike>();
+  private batchMatmulPipelines = new Map<number, GpuComputePipelineLike>();
   private layers: LayerBindings[] = [];
 
   private addXbToXBg!: GpuBindGroupLike;
@@ -388,8 +473,64 @@ export class NioWebGpuRunner implements WebGpuRunner {
     return { pipeline, bg, wgCount };
   }
 
+  private releaseModelBuffers(): void {
+    for (const b of this.allBuffers) {
+      b.destroy();
+    }
+    this.allBuffers = [];
+    this.layers = [];
+    this.batchShapeUniforms.clear();
+    this.canBatchPrefill = false;
+    this.config = null;
+    this.tokenizer = null;
+    this.info = null;
+  }
+
+  private bindBatchMatmul(
+    tensor: UploadedTensor,
+    inputBuf: GpuBufferLike,
+    outputBuf: GpuBufferLike
+  ): BatchMatmulBinding | undefined {
+    const ggmlType = tensor.meta.ggmlType;
+    const pipeline = this.batchMatmulPipelines.get(ggmlType);
+    if (!pipeline) return undefined;
+    const cols = tensor.meta.dims[0]!;
+    const rows = tensor.meta.dims[1]!;
+    const blockElems =
+      ggmlType === GGML_TYPE_Q4_K || ggmlType === GGML_TYPE_Q6_K ? 256 : 32;
+    const blocksPerRow = Math.floor(cols / blockElems);
+    const key = `${rows}:${blocksPerRow}:${cols}`;
+    let shape = this.batchShapeUniforms.get(key);
+    if (!shape) {
+      const buf = this.makeUniformU32([rows, blocksPerRow, cols, 1]);
+      shape = { buf, rows, blocksPerRow, cols };
+      this.batchShapeUniforms.set(key, shape);
+    }
+    const bg = this.device!.createBindGroup({
+      layout: pipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: shape.buf } },
+        { binding: 1, resource: { buffer: tensor.buffer } },
+        { binding: 2, resource: { buffer: inputBuf } },
+        { binding: 3, resource: { buffer: outputBuf } },
+      ],
+    });
+    const wgTotal =
+      ggmlType === GGML_TYPE_Q8_0
+        ? Math.ceil(rows / 8)
+        : ggmlType === GGML_TYPE_Q5_0 || ggmlType === GGML_TYPE_IQ4_NL
+          ? Math.ceil(rows / 4)
+          : rows;
+    return {
+      pipeline,
+      bg,
+      wgX: Math.min(wgTotal, 65535),
+      wgY: Math.ceil(wgTotal / 65535),
+    };
+  }
+
   async load(_modelId: string, modelBytes: Uint8Array, loraBytes?: Uint8Array): Promise<void> {
-    await this.unload();
+    this.releaseModelBuffers();
     if (typeof navigator === "undefined" || !("gpu" in navigator)) {
       throw new Error("WebGPU is not supported in this browser");
     }
@@ -410,40 +551,61 @@ export class NioWebGpuRunner implements WebGpuRunner {
       throw new Error("No WebGPU adapter available");
     }
 
-    const maxBinding = adapter.limits?.maxStorageBufferBindingSize ?? 128 * 1024 * 1024;
-    const maxBuf = adapter.limits?.maxBufferSize ?? 256 * 1024 * 1024;
-    this.device = await adapter.requestDevice({
-      requiredLimits: {
-        maxStorageBufferBindingSize: maxBinding,
-        maxBufferSize: maxBuf,
-      },
-    });
+    if (!this.device) {
+      const maxBinding = adapter.limits?.maxStorageBufferBindingSize ?? 128 * 1024 * 1024;
+      const maxBuf = adapter.limits?.maxBufferSize ?? 256 * 1024 * 1024;
+      this.device = await adapter.requestDevice({
+        requiredLimits: {
+          maxStorageBufferBindingSize: maxBinding,
+          maxBufferSize: maxBuf,
+        },
+      });
+      this.pipelinesReady = false;
+    }
 
     const parsed = parseGguf(modelBytes);
     this.config = parsed.config;
     this.tokenizer = new GgufBpeTokenizer(parsed.tokens, parsed.merges, parsed.tokenTypes);
 
-    // Compile shaders
-    this.matvecPipelines.set(GGML_TYPE_Q4_K, this.makePipeline(SHADER_MATVEC_Q4_K));
-    this.matvecPipelines.set(GGML_TYPE_Q6_K, this.makePipeline(SHADER_MATVEC_Q6_K));
-    this.matvecPipelines.set(GGML_TYPE_Q5_0, this.makePipeline(SHADER_MATVEC_Q5_0));
-    this.matvecPipelines.set(GGML_TYPE_Q8_0, this.makePipeline(SHADER_MATVEC_Q8_0));
-    this.matvecPipelines.set(GGML_TYPE_IQ4_NL, this.makePipeline(SHADER_MATVEC_IQ4_NL));
-    this.matvecPipelines.set(GGML_TYPE_IQ3_XXS, this.makePipeline(SHADER_MATVEC_IQ3_XXS));
-    this.pRmsNorm = this.makePipeline(SHADER_RMSNORM);
-    this.pAddVec = this.makePipeline(SHADER_ADD_VEC);
-    this.pSwiglu = this.makePipeline(SHADER_SWIGLU);
-    this.pRope = this.makePipeline(SHADER_ROPE_AND_CACHE);
-    this.pAtt = this.makePipeline(SHADER_GQA_ATTENTION);
-    this.pLora = this.makePipeline(SHADER_LORA_DELTA);
-    this.pRepeat = this.makePipeline(SHADER_REPEAT_PENALTY);
-    this.pArgmax1 = this.makePipeline(SHADER_ARGMAX_STAGE1);
-    this.pArgmax2 = this.makePipeline(SHADER_ARGMAX_STAGE2);
+    if (!this.pipelinesReady) {
+      // Compile single-token & batched prefill shaders once per persistent GPUDevice
+      this.matvecPipelines.set(GGML_TYPE_Q4_K, this.makePipeline(SHADER_MATVEC_Q4_K));
+      this.matvecPipelines.set(GGML_TYPE_Q6_K, this.makePipeline(SHADER_MATVEC_Q6_K));
+      this.matvecPipelines.set(GGML_TYPE_Q5_0, this.makePipeline(SHADER_MATVEC_Q5_0));
+      this.matvecPipelines.set(GGML_TYPE_Q8_0, this.makePipeline(SHADER_MATVEC_Q8_0));
+      this.matvecPipelines.set(GGML_TYPE_IQ4_NL, this.makePipeline(SHADER_MATVEC_IQ4_NL));
+      this.matvecPipelines.set(GGML_TYPE_IQ3_XXS, this.makePipeline(SHADER_MATVEC_IQ3_XXS));
+
+      this.batchMatmulPipelines.set(GGML_TYPE_Q4_K, this.makePipeline(SHADER_MATMUL_Q4_K_BATCH));
+      this.batchMatmulPipelines.set(GGML_TYPE_Q6_K, this.makePipeline(SHADER_MATMUL_Q6_K_BATCH));
+      this.batchMatmulPipelines.set(GGML_TYPE_Q5_0, this.makePipeline(SHADER_MATMUL_Q5_0_BATCH));
+      this.batchMatmulPipelines.set(GGML_TYPE_Q8_0, this.makePipeline(SHADER_MATMUL_Q8_0_BATCH));
+      this.batchMatmulPipelines.set(GGML_TYPE_IQ4_NL, this.makePipeline(SHADER_MATMUL_IQ4_NL_BATCH));
+
+      this.pRmsNorm = this.makePipeline(SHADER_RMSNORM);
+      this.pAddVec = this.makePipeline(SHADER_ADD_VEC);
+      this.pSwiglu = this.makePipeline(SHADER_SWIGLU);
+      this.pRope = this.makePipeline(SHADER_ROPE_AND_CACHE);
+      this.pAtt = this.makePipeline(SHADER_GQA_ATTENTION);
+      this.pLora = this.makePipeline(SHADER_LORA_DELTA);
+      this.pRepeat = this.makePipeline(SHADER_REPEAT_PENALTY);
+      this.pArgmax1 = this.makePipeline(SHADER_ARGMAX_STAGE1);
+      this.pArgmax2 = this.makePipeline(SHADER_ARGMAX_STAGE2);
+
+      this.pRmsNormBatch = this.makePipeline(SHADER_RMSNORM_BATCH);
+      this.pAddVecBatch = this.makePipeline(SHADER_ADD_VEC_BATCH);
+      this.pBiasAddBatch = this.makePipeline(SHADER_BIAS_ADD_BATCH);
+      this.pSwigluBatch = this.makePipeline(SHADER_SWIGLU_BATCH);
+      this.pRopeBatch = this.makePipeline(SHADER_ROPE_AND_CACHE_BATCH);
+      this.pAttBatch = this.makePipeline(SHADER_GQA_ATTENTION_BATCH);
+      this.pLoraBatch = this.makePipeline(SHADER_LORA_DELTA_BATCH);
+      this.pipelinesReady = true;
+    }
 
     let loraAdapter: ParsedLoraAdapter | null = null;
     if (loraBytes && loraBytes.byteLength > 0) {
       try {
-        loraAdapter = parseGgufLora(loraBytes);
+        loraAdapter = await parseAnyLora(loraBytes);
       } catch {
         loraAdapter = null;
       }
@@ -506,6 +668,39 @@ export class NioWebGpuRunner implements WebGpuRunner {
 
     this.ropeUniformBuf = this.createBuf(24, GPU_USAGE_UNIFORM | GPU_USAGE_COPY_DST);
     this.attUniformBuf = this.createBuf(16, GPU_USAGE_UNIFORM | GPU_USAGE_COPY_DST);
+
+    // Batched prefill activation & uniform buffers
+    this.xBatchBuf = this.createBuf(PREFILL_CHUNK * cfg.dim * 4, GPU_USAGE_STORAGE | GPU_USAGE_COPY_DST);
+    this.xbBatchBuf = this.createBuf(PREFILL_CHUNK * cfg.dim * 4, GPU_USAGE_STORAGE);
+    this.xb2BatchBuf = this.createBuf(PREFILL_CHUNK * qDim * 4, GPU_USAGE_STORAGE);
+    this.qBatchBuf = this.createBuf(PREFILL_CHUNK * qDim * 4, GPU_USAGE_STORAGE);
+    this.kBatchBuf = this.createBuf(PREFILL_CHUNK * kvDim * 4, GPU_USAGE_STORAGE);
+    this.vBatchBuf = this.createBuf(PREFILL_CHUNK * kvDim * 4, GPU_USAGE_STORAGE);
+    this.hbBatchBuf = this.createBuf(PREFILL_CHUNK * cfg.hiddenDim * 4, GPU_USAGE_STORAGE);
+    this.hb2BatchBuf = this.createBuf(PREFILL_CHUNK * cfg.hiddenDim * 4, GPU_USAGE_STORAGE);
+    this.addBatchUniformBuf = this.makeUniformU32([cfg.dim]);
+    this.swigluBatchUniformBuf = this.makeUniformU32([cfg.hiddenDim]);
+    this.qBiasBatchUniformBuf = this.makeUniformU32([qDim, 1]);
+    this.kvBiasBatchUniformBuf = this.makeUniformU32([kvDim, 1]);
+    this.ropeBatchUniformBuf = this.createBuf(32, GPU_USAGE_UNIFORM | GPU_USAGE_COPY_DST);
+    this.attBatchUniformBuf = this.createBuf(32, GPU_USAGE_UNIFORM | GPU_USAGE_COPY_DST);
+
+    this.addXbToXBatchBg = this.device.createBindGroup({
+      layout: this.pAddVecBatch.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: this.addBatchUniformBuf } },
+        { binding: 1, resource: { buffer: this.xBatchBuf } },
+        { binding: 2, resource: { buffer: this.xbBatchBuf } },
+      ],
+    });
+    this.swigluBatchBg = this.device.createBindGroup({
+      layout: this.pSwigluBatch.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: this.swigluBatchUniformBuf } },
+        { binding: 1, resource: { buffer: this.hbBatchBuf } },
+        { binding: 2, resource: { buffer: this.hb2BatchBuf } },
+      ],
+    });
 
     this.addXbToXBg = this.device.createBindGroup({
       layout: this.pAddVec.getBindGroupLayout(0),
@@ -623,6 +818,113 @@ export class NioWebGpuRunner implements WebGpuRunner {
         return { bg, wgCount: Math.ceil(pair.outDim / 64) };
       };
 
+      const makeBatchLoraBg = (
+        tensorName: string,
+        inBuf: GpuBufferLike,
+        outBuf: GpuBufferLike
+      ): BatchLoraBinding | undefined => {
+        const pair = loraAdapter?.pairs.get(tensorName);
+        if (!pair) return undefined;
+        const uData = new ArrayBuffer(32);
+        const uv = new DataView(uData);
+        uv.setUint32(0, pair.inDim, true);
+        uv.setUint32(4, pair.outDim, true);
+        uv.setUint32(8, pair.rank, true);
+        uv.setFloat32(12, pair.scale, true);
+        uv.setUint32(16, 1, true);
+        const uBuf = this.createBuf(32, GPU_USAGE_UNIFORM | GPU_USAGE_COPY_DST, new Uint8Array(uData));
+        const aBuf = this.createBuf(
+          pair.aF32.byteLength,
+          GPU_USAGE_STORAGE | GPU_USAGE_COPY_DST,
+          new Uint8Array(pair.aF32.buffer, pair.aF32.byteOffset, pair.aF32.byteLength)
+        );
+        const bBuf = this.createBuf(
+          pair.bF32.byteLength,
+          GPU_USAGE_STORAGE | GPU_USAGE_COPY_DST,
+          new Uint8Array(pair.bF32.buffer, pair.bF32.byteOffset, pair.bF32.byteLength)
+        );
+        const bg = this.device!.createBindGroup({
+          layout: this.pLoraBatch.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: uBuf } },
+            { binding: 1, resource: { buffer: aBuf } },
+            { binding: 2, resource: { buffer: bBuf } },
+            { binding: 3, resource: { buffer: inBuf } },
+            { binding: 4, resource: { buffer: outBuf } },
+          ],
+        });
+        return {
+          bg,
+          uBuf,
+          inDim: pair.inDim,
+          outDim: pair.outDim,
+          rank: pair.rank,
+          scale: pair.scale,
+          wgCount: Math.ceil(pair.outDim / 64),
+        };
+      };
+
+      const makeBatchBiasBg = (name: string, target: GpuBufferLike, uBuf: GpuBufferLike) => {
+        const t = uploaded.get(name);
+        if (!t) return undefined;
+        return this.device!.createBindGroup({
+          layout: this.pBiasAddBatch.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: uBuf } },
+            { binding: 1, resource: { buffer: target } },
+            { binding: 2, resource: { buffer: t.buffer } },
+          ],
+        });
+      };
+
+      const batchAttnNormBg = this.device.createBindGroup({
+        layout: this.pRmsNormBatch.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: rmsUniformBuf } },
+          { binding: 1, resource: { buffer: this.xBatchBuf } },
+          { binding: 2, resource: { buffer: req(`${p}.attn_norm.weight`).buffer } },
+          { binding: 3, resource: { buffer: this.xbBatchBuf } },
+        ],
+      });
+      const batchFfnNormBg = this.device.createBindGroup({
+        layout: this.pRmsNormBatch.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: rmsUniformBuf } },
+          { binding: 1, resource: { buffer: this.xBatchBuf } },
+          { binding: 2, resource: { buffer: req(`${p}.ffn_norm.weight`).buffer } },
+          { binding: 3, resource: { buffer: this.xbBatchBuf } },
+        ],
+      });
+      const batchRopeBg = this.device.createBindGroup({
+        layout: this.pRopeBatch.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: this.ropeBatchUniformBuf } },
+          { binding: 1, resource: { buffer: this.qBatchBuf } },
+          { binding: 2, resource: { buffer: this.kBatchBuf } },
+          { binding: 3, resource: { buffer: this.vBatchBuf } },
+          { binding: 4, resource: { buffer: kCache } },
+          { binding: 5, resource: { buffer: vCache } },
+        ],
+      });
+      const batchAttBg = this.device.createBindGroup({
+        layout: this.pAttBatch.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: this.attBatchUniformBuf } },
+          { binding: 1, resource: { buffer: this.qBatchBuf } },
+          { binding: 2, resource: { buffer: kCache } },
+          { binding: 3, resource: { buffer: vCache } },
+          { binding: 4, resource: { buffer: this.xb2BatchBuf } },
+        ],
+      });
+
+      const qBatch = this.bindBatchMatmul(req(`${p}.attn_q.weight`), this.xbBatchBuf, this.qBatchBuf);
+      const kBatch = this.bindBatchMatmul(req(`${p}.attn_k.weight`), this.xbBatchBuf, this.kBatchBuf);
+      const vBatch = this.bindBatchMatmul(req(`${p}.attn_v.weight`), this.xbBatchBuf, this.vBatchBuf);
+      const oBatch = this.bindBatchMatmul(req(`${p}.attn_output.weight`), this.xb2BatchBuf, this.xbBatchBuf);
+      const gateBatch = this.bindBatchMatmul(req(`${p}.ffn_gate.weight`), this.xbBatchBuf, this.hbBatchBuf);
+      const upBatch = this.bindBatchMatmul(req(`${p}.ffn_up.weight`), this.xbBatchBuf, this.hb2BatchBuf);
+      const downBatch = this.bindBatchMatmul(req(`${p}.ffn_down.weight`), this.hbBatchBuf, this.xbBatchBuf);
+
       this.layers.push({
         attnNormBg,
         qMatvec: this.bindMatvec(req(`${p}.attn_q.weight`), this.xbBuf, this.qBuf),
@@ -645,8 +947,40 @@ export class NioWebGpuRunner implements WebGpuRunner {
         gateLora: makeLoraBg(`${p}.ffn_gate.weight`, this.xbBuf, this.hbBuf),
         upLora: makeLoraBg(`${p}.ffn_up.weight`, this.xbBuf, this.hb2Buf),
         downLora: makeLoraBg(`${p}.ffn_down.weight`, this.hbBuf, this.xbBuf),
+        batchAttnNormBg,
+        qBatch,
+        kBatch,
+        vBatch,
+        qBatchLora: makeBatchLoraBg(`${p}.attn_q.weight`, this.xbBatchBuf, this.qBatchBuf),
+        kBatchLora: makeBatchLoraBg(`${p}.attn_k.weight`, this.xbBatchBuf, this.kBatchBuf),
+        vBatchLora: makeBatchLoraBg(`${p}.attn_v.weight`, this.xbBatchBuf, this.vBatchBuf),
+        qBatchBiasBg: makeBatchBiasBg(`${p}.attn_q.bias`, this.qBatchBuf, this.qBiasBatchUniformBuf),
+        kBatchBiasBg: makeBatchBiasBg(`${p}.attn_k.bias`, this.kBatchBuf, this.kvBiasBatchUniformBuf),
+        vBatchBiasBg: makeBatchBiasBg(`${p}.attn_v.bias`, this.vBatchBuf, this.kvBiasBatchUniformBuf),
+        batchRopeBg,
+        batchAttBg,
+        oBatch,
+        oBatchLora: makeBatchLoraBg(`${p}.attn_output.weight`, this.xb2BatchBuf, this.xbBatchBuf),
+        batchFfnNormBg,
+        gateBatch,
+        upBatch,
+        downBatch,
+        gateBatchLora: makeBatchLoraBg(`${p}.ffn_gate.weight`, this.xbBatchBuf, this.hbBatchBuf),
+        upBatchLora: makeBatchLoraBg(`${p}.ffn_up.weight`, this.xbBatchBuf, this.hb2BatchBuf),
+        downBatchLora: makeBatchLoraBg(`${p}.ffn_down.weight`, this.hbBatchBuf, this.xbBatchBuf),
       });
     }
+
+    this.canBatchPrefill = this.layers.every(
+      (lb) =>
+        lb.qBatch &&
+        lb.kBatch &&
+        lb.vBatch &&
+        lb.oBatch &&
+        lb.gateBatch &&
+        lb.upBatch &&
+        lb.downBatch
+    );
 
     this.finalNormBg = this.device.createBindGroup({
       layout: this.pRmsNorm.getBindGroupLayout(0),
@@ -940,6 +1274,167 @@ export class NioWebGpuRunner implements WebGpuRunner {
     return probs[0]!.id;
   }
 
+  private prefillChunk(tokenIds: number[], startPos: number): void {
+    const dev = this.device!;
+    const cfg = this.config!;
+    const batchLen = tokenIds.length;
+    if (batchLen === 0) return;
+
+    const xHost = new Float32Array(batchLen * cfg.dim);
+    const rowTmp = new Float32Array(cfg.dim);
+    for (let t = 0; t < batchLen; t++) {
+      dequantizeRow(this.embBytes!, tokenIds[t]!, cfg.dim, this.embMeta!.ggmlType, rowTmp);
+      xHost.set(rowTmp, t * cfg.dim);
+    }
+    dev.queue.writeBuffer(this.xBatchBuf, 0, xHost);
+
+    for (const shape of this.batchShapeUniforms.values()) {
+      dev.queue.writeBuffer(
+        shape.buf,
+        0,
+        new Uint32Array([shape.rows, shape.blocksPerRow, shape.cols, batchLen])
+      );
+    }
+
+    const qDim = cfg.nHeads * cfg.headDim;
+    const kvDim = cfg.nKvHeads * cfg.headDim;
+    dev.queue.writeBuffer(this.addBatchUniformBuf, 0, new Uint32Array([batchLen * cfg.dim]));
+    dev.queue.writeBuffer(this.swigluBatchUniformBuf, 0, new Uint32Array([batchLen * cfg.hiddenDim]));
+    dev.queue.writeBuffer(this.qBiasBatchUniformBuf, 0, new Uint32Array([qDim, batchLen]));
+    dev.queue.writeBuffer(this.kvBiasBatchUniformBuf, 0, new Uint32Array([kvDim, batchLen]));
+
+    const isNeox =
+      cfg.arch === "qwen2" || cfg.arch === "qwen2moe" || cfg.arch === "gemma" || cfg.arch === "phi3"
+        ? 1
+        : 0;
+    const ropeBuf = new ArrayBuffer(32);
+    const rv = new DataView(ropeBuf);
+    rv.setUint32(0, cfg.nHeads, true);
+    rv.setUint32(4, cfg.nKvHeads, true);
+    rv.setUint32(8, cfg.headDim, true);
+    rv.setUint32(12, startPos, true);
+    rv.setFloat32(16, cfg.ropeFreqBase, true);
+    rv.setUint32(20, isNeox, true);
+    rv.setUint32(24, batchLen, true);
+    dev.queue.writeBuffer(this.ropeBatchUniformBuf, 0, new Uint8Array(ropeBuf));
+
+    dev.queue.writeBuffer(
+      this.attBatchUniformBuf,
+      0,
+      new Uint32Array([cfg.nHeads, cfg.nKvHeads, cfg.headDim, startPos, batchLen, 0, 0, 0])
+    );
+
+    const tTiles = Math.ceil(batchLen / 8);
+    const qPairsWg = Math.ceil((cfg.nHeads * (cfg.headDim >> 1)) / 64);
+    const addWg = Math.ceil((batchLen * cfg.dim) / 64);
+    const hidWg = Math.ceil((batchLen * cfg.hiddenDim) / 64);
+    const qWg = Math.ceil(qDim / 64);
+    const kvWg = Math.ceil(kvDim / 64);
+
+    const enc = dev.createCommandEncoder();
+    const pass = enc.beginComputePass();
+
+    const runBatchLora = (lb?: BatchLoraBinding) => {
+      if (!lb) return;
+      const u = new ArrayBuffer(32);
+      const uv = new DataView(u);
+      uv.setUint32(0, lb.inDim, true);
+      uv.setUint32(4, lb.outDim, true);
+      uv.setUint32(8, lb.rank, true);
+      uv.setFloat32(12, lb.scale, true);
+      uv.setUint32(16, batchLen, true);
+      dev.queue.writeBuffer(lb.uBuf, 0, new Uint8Array(u));
+      pass.setPipeline(this.pLoraBatch);
+      pass.setBindGroup(0, lb.bg);
+      pass.dispatchWorkgroups(lb.wgCount, 1, batchLen);
+    };
+
+    for (let l = 0; l < this.layers.length; l++) {
+      const lb = this.layers[l]!;
+      pass.setPipeline(this.pRmsNormBatch);
+      pass.setBindGroup(0, lb.batchAttnNormBg!);
+      pass.dispatchWorkgroups(batchLen);
+
+      pass.setPipeline(lb.qBatch!.pipeline);
+      pass.setBindGroup(0, lb.qBatch!.bg);
+      pass.dispatchWorkgroups(lb.qBatch!.wgX, lb.qBatch!.wgY, tTiles);
+      runBatchLora(lb.qBatchLora);
+
+      pass.setPipeline(lb.kBatch!.pipeline);
+      pass.setBindGroup(0, lb.kBatch!.bg);
+      pass.dispatchWorkgroups(lb.kBatch!.wgX, lb.kBatch!.wgY, tTiles);
+      runBatchLora(lb.kBatchLora);
+
+      pass.setPipeline(lb.vBatch!.pipeline);
+      pass.setBindGroup(0, lb.vBatch!.bg);
+      pass.dispatchWorkgroups(lb.vBatch!.wgX, lb.vBatch!.wgY, tTiles);
+      runBatchLora(lb.vBatchLora);
+
+      if (lb.qBatchBiasBg) {
+        pass.setPipeline(this.pBiasAddBatch);
+        pass.setBindGroup(0, lb.qBatchBiasBg);
+        pass.dispatchWorkgroups(qWg, batchLen);
+      }
+      if (lb.kBatchBiasBg) {
+        pass.setPipeline(this.pBiasAddBatch);
+        pass.setBindGroup(0, lb.kBatchBiasBg);
+        pass.dispatchWorkgroups(kvWg, batchLen);
+      }
+      if (lb.vBatchBiasBg) {
+        pass.setPipeline(this.pBiasAddBatch);
+        pass.setBindGroup(0, lb.vBatchBiasBg);
+        pass.dispatchWorkgroups(kvWg, batchLen);
+      }
+
+      pass.setPipeline(this.pRopeBatch);
+      pass.setBindGroup(0, lb.batchRopeBg!);
+      pass.dispatchWorkgroups(qPairsWg, batchLen);
+
+      pass.setPipeline(this.pAttBatch);
+      pass.setBindGroup(0, lb.batchAttBg!);
+      pass.dispatchWorkgroups(cfg.nHeads, batchLen);
+
+      pass.setPipeline(lb.oBatch!.pipeline);
+      pass.setBindGroup(0, lb.oBatch!.bg);
+      pass.dispatchWorkgroups(lb.oBatch!.wgX, lb.oBatch!.wgY, tTiles);
+      runBatchLora(lb.oBatchLora);
+
+      pass.setPipeline(this.pAddVecBatch);
+      pass.setBindGroup(0, this.addXbToXBatchBg);
+      pass.dispatchWorkgroups(addWg);
+
+      pass.setPipeline(this.pRmsNormBatch);
+      pass.setBindGroup(0, lb.batchFfnNormBg!);
+      pass.dispatchWorkgroups(batchLen);
+
+      pass.setPipeline(lb.gateBatch!.pipeline);
+      pass.setBindGroup(0, lb.gateBatch!.bg);
+      pass.dispatchWorkgroups(lb.gateBatch!.wgX, lb.gateBatch!.wgY, tTiles);
+      runBatchLora(lb.gateBatchLora);
+
+      pass.setPipeline(lb.upBatch!.pipeline);
+      pass.setBindGroup(0, lb.upBatch!.bg);
+      pass.dispatchWorkgroups(lb.upBatch!.wgX, lb.upBatch!.wgY, tTiles);
+      runBatchLora(lb.upBatchLora);
+
+      pass.setPipeline(this.pSwigluBatch);
+      pass.setBindGroup(0, this.swigluBatchBg);
+      pass.dispatchWorkgroups(hidWg);
+
+      pass.setPipeline(lb.downBatch!.pipeline);
+      pass.setBindGroup(0, lb.downBatch!.bg);
+      pass.dispatchWorkgroups(lb.downBatch!.wgX, lb.downBatch!.wgY, tTiles);
+      runBatchLora(lb.downBatchLora);
+
+      pass.setPipeline(this.pAddVecBatch);
+      pass.setBindGroup(0, this.addXbToXBatchBg);
+      pass.dispatchWorkgroups(addWg);
+    }
+
+    pass.end();
+    dev.queue.submit([enc.finish()]);
+  }
+
   async generateStream(
     prompt: string,
     opts: Required<Pick<GenerateOpts, "maxTokens" | "temperature" | "topP">> & {
@@ -961,10 +1456,21 @@ export class NioWebGpuRunner implements WebGpuRunner {
     const mode = useGpuArgmax ? "argmax" : "logits";
 
     let stepOut: { tokenId?: number; logits?: Float32Array } = {};
-    for (let pos = 0; pos < maxPrompt; pos++) {
+    if (this.canBatchPrefill && maxPrompt > 1) {
+      const prefillEnd = maxPrompt - 1;
+      for (let start = 0; start < prefillEnd; start += PREFILL_CHUNK) {
+        if (opts.signal?.aborted) return "";
+        const end = Math.min(start + PREFILL_CHUNK, prefillEnd);
+        this.prefillChunk(promptIds.slice(start, end), start);
+      }
       if (opts.signal?.aborted) return "";
-      const isLast = pos === maxPrompt - 1;
-      stepOut = await this.forwardToken(promptIds[pos]!, pos, isLast ? mode : "none");
+      stepOut = await this.forwardToken(promptIds[maxPrompt - 1]!, maxPrompt - 1, mode);
+    } else {
+      for (let pos = 0; pos < maxPrompt; pos++) {
+        if (opts.signal?.aborted) return "";
+        const isLast = pos === maxPrompt - 1;
+        stepOut = await this.forwardToken(promptIds[pos]!, pos, isLast ? mode : "none");
+      }
     }
 
     opts.onStage?.("Streaming on WebGPU...");
@@ -998,15 +1504,6 @@ export class NioWebGpuRunner implements WebGpuRunner {
   }
 
   async unload(): Promise<void> {
-    for (const b of this.allBuffers) {
-      b.destroy();
-    }
-    this.allBuffers = [];
-    this.layers = [];
-    this.device?.destroy();
-    this.device = null;
-    this.config = null;
-    this.tokenizer = null;
-    this.info = null;
+    this.releaseModelBuffers();
   }
 }

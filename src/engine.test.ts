@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { NioWebEngine } from "./engine.js";
 import { GgufBpeTokenizer, parseGguf } from "./gguf_parser.js";
+import { parseAnyLora } from "./lora.js";
 import { ORCA_PODS, parseLeadRoute, podArtifactFilename } from "./orca_pods.js";
 import { MemoryStorage } from "./storage.js";
 import type { WllamaLike } from "./backends.js";
@@ -84,5 +85,59 @@ test("Orca catalog tiers and pod routing helpers", async () => {
   }
   assert.equal(parseLeadRoute("Route: repair-reasoner\n"), "repair-reasoner");
   assert.equal(parseLeadRoute("unknown"), "pod-0");
-  assert.equal(podArtifactFilename("orca-omni", "pod-2"), "orca-mini-pod-2-1.5b-q4_k_m.gguf");
+  assert.equal(podArtifactFilename("orca-omni", "pod-2"), "orca-pod-2-1-5b-q4_k_m.gguf");
+});
+
+test("parseAnyLora extracts PEFT Safetensors LoRA from .tar.gz archive", async () => {
+  const cfgBytes = new TextEncoder().encode(JSON.stringify({ r: 2, lora_alpha: 4 }));
+  const weights = new Float32Array([1, 2, 3, 4, 5, 6, 0.5, -0.5, 1, -1, 0, 2]);
+  const headerJson = new TextEncoder().encode(
+    JSON.stringify({
+      "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight": {
+        dtype: "F32",
+        shape: [2, 3],
+        data_offsets: [0, 24],
+      },
+      "base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight": {
+        dtype: "F32",
+        shape: [3, 2],
+        data_offsets: [24, 48],
+      },
+    })
+  );
+  const stBytes = new Uint8Array(8 + headerJson.byteLength + weights.byteLength);
+  new DataView(stBytes.buffer).setBigUint64(0, BigInt(headerJson.byteLength), true);
+  stBytes.set(headerJson, 8);
+  stBytes.set(new Uint8Array(weights.buffer), 8 + headerJson.byteLength);
+
+  function tarEntry(name: string, content: Uint8Array): Uint8Array {
+    const pad = (512 - (content.byteLength % 512)) % 512;
+    const out = new Uint8Array(512 + content.byteLength + pad);
+    out.set(new TextEncoder().encode(name), 0);
+    out.set(new TextEncoder().encode(content.byteLength.toString(8).padStart(11, "0")), 124);
+    out[156] = 48;
+    out.set(content, 512);
+    return out;
+  }
+
+  const e1 = tarEntry("folio-kids/adapter_config.json", cfgBytes);
+  const e2 = tarEntry("folio-kids/adapter_model.safetensors", stBytes);
+  const tar = new Uint8Array(e1.byteLength + e2.byteLength + 1024);
+  tar.set(e1, 0);
+  tar.set(e2, e1.byteLength);
+
+  const cs = new CompressionStream("gzip");
+  const writer = cs.writable.getWriter();
+  await writer.write(tar);
+  await writer.close();
+  const gz = new Uint8Array(await new Response(cs.readable).arrayBuffer());
+
+  const parsed = await parseAnyLora(gz);
+  assert.equal(parsed.alpha, 4);
+  const pair = parsed.pairs.get("blk.0.attn_q.weight");
+  assert.ok(pair);
+  assert.equal(pair.rank, 2);
+  assert.equal(pair.inDim, 3);
+  assert.equal(pair.outDim, 3);
+  assert.equal(pair.scale, 2);
 });

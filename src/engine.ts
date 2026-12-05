@@ -68,16 +68,6 @@ async function fetchBrowserWebGrounding(query: string): Promise<string | null> {
 }
 
 const COMPANION_SYSTEM_PROMPTS: Record<string, string> = {
-  viper:
-    "You are Viper, Nio's tactical terminal striker. Give crisp, exact shell and CLI answers.",
-  skate:
-    "You are Skate, Nio's ambient desk companion. Be concise, natural, and helpful.",
-  manta:
-    "You are Manta, Nio's systems architect. For ordinary questions, answer directly in 1-3 concise sentences and stay under 60 words unless the user asks for detail. Give each idea once; do not repeat or rephrase earlier points. Stop as soon as the question is answered.",
-  beluga:
-    "You are Beluga, Nio's technical companion. Answer the user's actual question directly and accurately. Follow the requested format and length. For complex answers, include one brief <think>...</think> block before the answer.",
-  blue:
-    "You are Blue, Nio's technical companion. Answer the user's actual question directly and accurately in the requested format. Be concise and relevant.",
   cheetah:
     "You are Cheetah, Nio's Sovereign Sub-20ms Code Sprinter. Emit concise, high-speed code, terminal commands, and immediate syntax refactors with zero conversational filler.",
   tiger:
@@ -86,6 +76,10 @@ const COMPANION_SYSTEM_PROMPTS: Record<string, string> = {
     "You are Fox, Nio's Sovereign Articulate Mentor, Rubber Duck, and Interactive Pair Programmer. Be conversational, insightful, engaging, and clear.",
   rabbit:
     "You are Rabbit, Nio's Sovereign Deep Thinker, Architectural Reasoner, and Root-Cause Detective. For non-trivial questions, include one brief <think>...</think> block before the answer, then provide your precise diagnosis and implementation.",
+  beluga:
+    "You are Beluga, Nio's technical companion. Answer the user's actual question directly and accurately. Follow the requested format and length. For complex answers, include one brief <think>...</think> block before the answer.",
+  blue:
+    "You are Blue, Nio's technical companion. Answer the user's actual question directly and accurately in the requested format. Be concise and relevant.",
 };
 
 function defaultSystemPromptForTier(tierId: string): string {
@@ -211,8 +205,9 @@ export class NioWebEngine implements NioEngine {
     let loraBytes: Uint8Array | undefined;
     let loraName: string | undefined;
     let loraFallbackReason: string | undefined;
-    if (lora && lora.trim()) {
-      const lTrim = lora.trim();
+    const lNorm = lora?.trim().toLowerCase() ?? "";
+    if (lNorm && lNorm !== "no-loras" && lNorm !== "none" && lNorm !== "auto") {
+      const lTrim = lora!.trim();
       const candidates = [
         lTrim,
         `${lTrim}.gguf`,
@@ -294,7 +289,7 @@ export class NioWebEngine implements NioEngine {
     };
 
     let memBlock = "";
-    if (effectiveOpts.useMemory) {
+    if (effectiveOpts.useMemory && this.loadedModel.tierId.startsWith("mink")) {
       const taught = extractNaturalTeaching(prompt);
       if (taught) {
         await appendMemory(
@@ -317,19 +312,54 @@ export class NioWebEngine implements NioEngine {
 
     let systemPrompt = defaultSystemPromptForTier(this.loadedModel.tierId);
 
+    const useWeb = opts?.useWeb ?? true;
+    const maxRetries = Math.max(1, Math.min(opts?.retries ?? 3, 10));
+
     let webCtx = "";
     let routedPod: string | undefined;
     if (this.loadedModel.tierId.startsWith("owl")) {
-      const explicitFolio =
-        parseOwlFolio(opts?.lora ?? "") ?? parseOwlFolio(this.loadedModel.loraName ?? "");
-      const folio = explicitFolio ?? routeOwlFolio(prompt);
-      routedPod = folio;
-      systemPrompt = owlFolioSystemPrompt(folio);
-      if (folio === "folio-encyclopedia") {
-        opts?.onStage?.("Scouting web...");
-        const snippet = await fetchBrowserWebGrounding(prompt);
-        if (snippet) {
-          webCtx = `[Live Web Search Results]\n- ${snippet}\n\n`;
+      if (opts?.folio === "no-folios") {
+        if (useWeb) {
+          opts?.onStage?.("Scouting web...");
+          const snippet = await fetchBrowserWebGrounding(prompt);
+          if (snippet) {
+            webCtx = `[Live Web Search Results]\n- ${snippet}\n\n`;
+          }
+        }
+      } else {
+        const explicitFolio =
+          (opts?.folio && opts.folio !== "auto" ? parseOwlFolio(opts.folio) : null) ??
+          parseOwlFolio(opts?.lora ?? "") ??
+          parseOwlFolio(this.loadedModel.loraName ?? "");
+        const folio = explicitFolio ?? routeOwlFolio(prompt);
+        routedPod = folio;
+        systemPrompt = owlFolioSystemPrompt(folio);
+        if (this.activeBackend.kind === "webgpu" && this.loadedModel.loraName !== folio) {
+          const folioPrefix = this.loadedModel.tierId === "owl-xs" ? "owl-xs-135m" : "owl-0.5b";
+          const folioFile = `${folioPrefix}.${folio}.tar.gz`;
+          const folioBytes = await this.storage.get(folioFile);
+          const baseBytes = await this.storage.get(this.loadedModel.primaryArtifact);
+          if (folioBytes && baseBytes) {
+            opts?.onStage?.(`Applying Owl ${folio} LoRA...`);
+            const caps = await detectBrowserCapabilities();
+            const cores = typeof navigator !== "undefined" ? navigator.hardwareConcurrency || 4 : 4;
+            const threads =
+              caps.crossOriginIsolated && caps.sharedArrayBuffer ? Math.min(cores, 8) : 1;
+            await this.activeBackend.load({
+              modelId: `${this.loadedModel.tierId}:${folio}`,
+              modelBytes: baseBytes,
+              loraBytes: folioBytes,
+              threads,
+            });
+            this.loadedModel.loraName = folio;
+          }
+        }
+        if (useWeb && folio === "folio-encyclopedia") {
+          opts?.onStage?.("Scouting web...");
+          const snippet = await fetchBrowserWebGrounding(prompt);
+          if (snippet) {
+            webCtx = `[Live Web Search Results]\n- ${snippet}\n\n`;
+          }
         }
       }
     }
@@ -341,7 +371,7 @@ export class NioWebEngine implements NioEngine {
 
       const trimmedLower = prompt.trim().toLowerCase();
       const isWhQuestion = /^(what|why|how|when|where|who)\b/.test(trimmedLower);
-      if (!looksLikeCodeTask(prompt) && (isWhQuestion || prompt.trim().endsWith("?"))) {
+      if (useWeb && !looksLikeCodeTask(prompt) && (isWhQuestion || prompt.trim().endsWith("?"))) {
         opts?.onStage?.("Scouting web...");
         const snippet = await fetchBrowserWebGrounding(prompt);
         if (snippet) {
@@ -349,36 +379,48 @@ export class NioWebEngine implements NioEngine {
         }
       }
 
-      if (this.activeLoadedArtifact !== this.loadedModel.primaryArtifact) {
-        const leadBytes = await this.storage.get(this.loadedModel.primaryArtifact);
-        if (leadBytes) {
-          opts?.onStage?.("Loading Orca Lead router...");
-          await this.activeBackend.load({
-            modelId: this.loadedModel.tierId,
-            modelBytes: leadBytes,
-            threads,
-          });
-          this.activeLoadedArtifact = this.loadedModel.primaryArtifact;
-        }
-      }
+      if (opts?.pod === "no-pods") {
+        routedPod = "lead";
+        systemPrompt = "You are Orca Lead, created by Nio Labs. Answer directly and concisely.";
+      } else {
+        let pod =
+          opts?.pod && opts.pod !== "auto" ? parseLeadRoute(opts.pod) : undefined;
 
-      opts?.onStage?.("Routing Orca Pod...");
-      const routePrompt = `<|im_start|>system\n${leadSystemPrompt()}<|im_end|>\n<|im_start|>user\n${prompt}<|im_end|>\n<|im_start|>assistant\n`;
-      let rawRoute = "";
-      try {
-        await this.activeBackend.generateStream(
-          routePrompt,
-          { maxTokens: 16, temperature: 0.0, topP: 0.9, signal: opts?.signal },
-          (t) => {
-            rawRoute += t;
+      if (!pod) {
+        if (this.activeLoadedArtifact !== this.loadedModel.primaryArtifact) {
+          const leadBytes = await this.storage.get(this.loadedModel.primaryArtifact);
+          if (leadBytes) {
+            opts?.onStage?.("Loading Orca Lead router...");
+            await this.activeBackend.load({
+              modelId: this.loadedModel.tierId,
+              modelBytes: leadBytes,
+              threads,
+            });
+            this.activeLoadedArtifact = this.loadedModel.primaryArtifact;
           }
-        );
-      } catch {
-        // Fallback to pod-0 if routing fails
-      }
-      let pod = parseLeadRoute(rawRoute);
-      if (pod === "pod-0" && !looksLikeCodeTask(prompt)) {
-        pod = "pod-5";
+        }
+
+        opts?.onStage?.("Routing Orca Pod...");
+        const routePrompt = `<|im_start|>system\n${leadSystemPrompt()}<|im_end|>\n<|im_start|>user\n${prompt}<|im_end|>\n<|im_start|>assistant\n`;
+        let rawRoute = "";
+        try {
+          await this.activeBackend.generateStream(
+            routePrompt,
+            { maxTokens: 16, temperature: 0.0, topP: 0.9, signal: opts?.signal },
+            (t) => {
+              rawRoute += t;
+            }
+          );
+        } catch {
+          // Fallback to pod-0 if routing fails
+        }
+        pod = parseLeadRoute(rawRoute);
+        if (pod === "pod-0" && !looksLikeCodeTask(prompt)) {
+          pod = "pod-5";
+        }
+        if (opts?.think === true && pod !== "pod-5") {
+          pod = "reasoner";
+        }
       }
       routedPod = pod;
       const isCasualChat =
@@ -395,14 +437,15 @@ export class NioWebEngine implements NioEngine {
       let podBytes = await this.storage.get(podFile);
       if (!podBytes) {
         const tierDef = this.catalogDefs.find((c) => c.id === this.loadedModel?.tierId);
-        const baseUrl = tierDef?.artifacts[0]?.url;
-        if (baseUrl) {
+        const podArt = tierDef?.artifacts.find((a) => a.filename === podFile);
+        const podUrl = podArt?.url ?? tierDef?.artifacts[0]?.url?.replace(/[^/]+$/, podFile);
+        if (podUrl) {
           try {
             opts?.onStage?.(`Pulling Orca ${pod}...`);
             const fetched = await fetchWithProgressAndVerify(
               `${this.loadedModel.tierId}-${pod}`,
-              baseUrl.replace(/[^/]+$/, podFile),
-              ""
+              podUrl,
+              podArt?.sha256 ?? ""
             );
             await this.storage.put(podFile, fetched);
             podBytes = fetched;
@@ -415,15 +458,22 @@ export class NioWebEngine implements NioEngine {
         podFile = this.loadedModel.secondaryArtifact;
         podBytes = await this.storage.get(podFile);
       }
-      if (podBytes && podFile !== this.activeLoadedArtifact) {
-        opts?.onStage?.(`Switching to Orca ${pod}...`);
-        await this.activeBackend.load({
-          modelId: `${this.loadedModel.tierId}:${pod}`,
-          modelBytes: podBytes,
-          threads,
-        });
-        this.activeLoadedArtifact = podFile;
+        if (podBytes && podFile !== this.activeLoadedArtifact) {
+          opts?.onStage?.(`Switching to Orca ${pod}...`);
+          await this.activeBackend.load({
+            modelId: `${this.loadedModel.tierId}:${pod}`,
+            modelBytes: podBytes,
+            threads,
+          });
+          this.activeLoadedArtifact = podFile;
+        }
       }
+    }
+
+    if (opts?.think === true && !systemPrompt.includes("<think>")) {
+      systemPrompt = `${systemPrompt} Think briefly in <think>...</think> before the final answer.`;
+    } else if (opts?.think === false) {
+      systemPrompt = `${systemPrompt} Answer directly without <think> tags.`;
     }
 
     const recentHistory = (opts?.history ?? []).slice(-3);
@@ -451,25 +501,47 @@ export class NioWebEngine implements NioEngine {
     );
 
     let healed = false;
-    if (effectiveOpts.verify && this.verifyHook) {
-      try {
-        await this.verifyHook(text);
-      } catch (err) {
-        const issue = err instanceof Error ? err.message : String(err);
-        const healPrompt = `<|im_start|>system\n${systemPrompt}<|im_end|>\n<|im_start|>user\nFix the following issue in your previous answer:\nIssue: ${issue}\n\nOriginal request: ${prompt}\n\nPrevious draft:\n${text}<|im_end|>\n<|im_start|>assistant\n`;
-        onToken("\n\n[Mink Heal]\n");
-        const healedText = await this.activeBackend.generateStream(
-          healPrompt,
-          {
-            maxTokens: effectiveOpts.maxTokens,
-            temperature: 0.0,
-            topP: effectiveOpts.topP,
-          },
-          onToken
-        );
-        if (healedText.trim()) {
-          text = healedText;
-          healed = true;
+    if (effectiveOpts.verify) {
+      const checkDraft = async (draft: string) => {
+        if (this.verifyHook) {
+          await this.verifyHook(draft);
+          return;
+        }
+        const trimmedDraft = draft.trim();
+        if (!trimmedDraft) throw new Error("Empty response");
+        const fenceCount = (trimmedDraft.match(/```/g) ?? []).length;
+        if (fenceCount % 2 !== 0) throw new Error("Unclosed markdown code fence");
+        const jsonMatch = trimmedDraft.match(/```json\s*([\s\S]*?)```/i);
+        if (jsonMatch?.[1]) {
+          JSON.parse(jsonMatch[1]);
+        }
+      };
+
+      for (let attempt = 1; attempt <= maxRetries; attempt++) {
+        try {
+          await checkDraft(text);
+          break;
+        } catch (err) {
+          const issue = err instanceof Error ? err.message : String(err);
+          opts?.onStage?.(`Verify failed (${attempt}/${maxRetries}): ${issue}`);
+          const healPrompt = `<|im_start|>system\n${systemPrompt}<|im_end|>\n<|im_start|>user\nFix the following issue in your previous answer:\nIssue: ${issue}\n\nOriginal request: ${prompt}\n\nPrevious draft:\n${text}<|im_end|>\n<|im_start|>assistant\n`;
+          onToken(`\n\n[Heal ${attempt}/${maxRetries}]\n`);
+          const healedText = await this.activeBackend.generateStream(
+            healPrompt,
+            {
+              maxTokens: effectiveOpts.maxTokens,
+              temperature: 0.0,
+              topP: effectiveOpts.topP,
+              signal: opts?.signal,
+            },
+            onToken
+          );
+          if (healedText.trim()) {
+            text = healedText;
+            healed = true;
+          } else {
+            break;
+          }
         }
       }
     }

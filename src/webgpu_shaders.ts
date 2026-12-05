@@ -837,3 +837,600 @@ fn main(@builtin(workgroup_id) wg_id: vec3<u32>, @builtin(local_invocation_id) l
     }
 }
 `;
+
+// ============================================================================
+// Batched Prompt Prefill Shaders (8 tokens per weight-read tile -> ~8x faster TTFT)
+// ============================================================================
+
+export const SHADER_RMSNORM_BATCH = /* wgsl */ `
+struct RmsParams { dim: u32, eps: f32 }
+@group(0) @binding(0) var<uniform> params: RmsParams;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read> weight: array<f32>;
+@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+var<workgroup> partial_sq: array<f32, 64>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wg_id: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let tid = lid.x;
+    let base = wg_id.x * params.dim;
+    var sq: f32 = 0.0;
+    var i = tid;
+    loop {
+        if (i >= params.dim) { break; }
+        let v = x[base + i];
+        sq += v * v;
+        i += 64u;
+    }
+    partial_sq[tid] = sq;
+    workgroupBarrier();
+    var stride = 32u;
+    loop {
+        if (stride == 0u) { break; }
+        if (tid < stride) { partial_sq[tid] += partial_sq[tid + stride]; }
+        workgroupBarrier();
+        stride = stride >> 1u;
+    }
+    let rms_inv = inverseSqrt(partial_sq[0] / f32(params.dim) + params.eps);
+    i = tid;
+    loop {
+        if (i >= params.dim) { break; }
+        out[base + i] = x[base + i] * rms_inv * weight[i];
+        i += 64u;
+    }
+}
+`;
+
+export const SHADER_ADD_VEC_BATCH = /* wgsl */ `
+struct Params { total_elems: u32 }
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read_write> dst: array<f32>;
+@group(0) @binding(2) var<storage, read> src: array<f32>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i < params.total_elems) { dst[i] += src[i]; }
+}
+`;
+
+export const SHADER_BIAS_ADD_BATCH = /* wgsl */ `
+struct Params { dim: u32, batch_len: u32 }
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read_write> dst: array<f32>;
+@group(0) @binding(2) var<storage, read> bias: array<f32>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(workgroup_id) wg_id: vec3<u32>) {
+    let i = gid.x;
+    let t = wg_id.y;
+    if (i < params.dim && t < params.batch_len) {
+        dst[t * params.dim + i] += bias[i];
+    }
+}
+`;
+
+export const SHADER_SWIGLU_BATCH = /* wgsl */ `
+struct Params { total_elems: u32 }
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read_write> gate: array<f32>;
+@group(0) @binding(2) var<storage, read> up: array<f32>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i < params.total_elems) {
+        let g = gate[i];
+        gate[i] = (g / (1.0 + exp(-g))) * up[i];
+    }
+}
+`;
+
+export const SHADER_ROPE_AND_CACHE_BATCH = /* wgsl */ `
+struct RopeBatchParams {
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    start_pos: u32,
+    freq_base: f32,
+    is_neox: u32,
+    batch_len: u32,
+    _pad: u32,
+}
+@group(0) @binding(0) var<uniform> params: RopeBatchParams;
+@group(0) @binding(1) var<storage, read_write> q: array<f32>;
+@group(0) @binding(2) var<storage, read_write> k: array<f32>;
+@group(0) @binding(3) var<storage, read> v: array<f32>;
+@group(0) @binding(4) var<storage, read_write> k_cache: array<f32>;
+@group(0) @binding(5) var<storage, read_write> v_cache: array<f32>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(workgroup_id) wg_id: vec3<u32>) {
+    let t = wg_id.y;
+    if (t >= params.batch_len) { return; }
+    let half_dim = params.head_dim >> 1u;
+    let total_q_pairs = params.n_heads * half_dim;
+    let idx = gid.x;
+    if (idx < total_q_pairs) {
+        let h = idx / half_dim;
+        let i = idx % half_dim;
+        let pos = params.start_pos + t;
+        let freq = 1.0 / pow(params.freq_base, f32(2u * i) / f32(params.head_dim));
+        let theta = f32(pos) * freq;
+        let c = cos(theta);
+        let s = sin(theta);
+
+        let idx0 = select(2u * i, i, params.is_neox != 0u);
+        let idx1 = select(2u * i + 1u, i + half_dim, params.is_neox != 0u);
+
+        let q_dim = params.n_heads * params.head_dim;
+        let q_base = t * q_dim + h * params.head_dim;
+        let q0 = q[q_base + idx0];
+        let q1 = q[q_base + idx1];
+        q[q_base + idx0] = q0 * c - q1 * s;
+        q[q_base + idx1] = q0 * s + q1 * c;
+
+        if (h < params.n_kv_heads) {
+            let kv_dim = params.n_kv_heads * params.head_dim;
+            let k_base = t * kv_dim + h * params.head_dim;
+            let k0 = k[k_base + idx0];
+            let k1 = k[k_base + idx1];
+            let kr0 = k0 * c - k1 * s;
+            let kr1 = k0 * s + k1 * c;
+            k[k_base + idx0] = kr0;
+            k[k_base + idx1] = kr1;
+
+            let cache_base = pos * kv_dim + h * params.head_dim;
+            k_cache[cache_base + idx0] = kr0;
+            k_cache[cache_base + idx1] = kr1;
+            v_cache[cache_base + idx0] = v[k_base + idx0];
+            v_cache[cache_base + idx1] = v[k_base + idx1];
+        }
+    }
+}
+`;
+
+export const SHADER_GQA_ATTENTION_BATCH = /* wgsl */ `
+struct AttBatchParams {
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    start_pos: u32,
+    batch_len: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+}
+@group(0) @binding(0) var<uniform> params: AttBatchParams;
+@group(0) @binding(1) var<storage, read> q: array<f32>;
+@group(0) @binding(2) var<storage, read> k_cache: array<f32>;
+@group(0) @binding(3) var<storage, read> v_cache: array<f32>;
+@group(0) @binding(4) var<storage, read_write> out: array<f32>;
+
+var<workgroup> scores: array<f32, 1024>;
+var<workgroup> reduce_buf: array<f32, 64>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wg_id: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let h = wg_id.x;
+    let b = wg_id.y;
+    if (h >= params.n_heads || b >= params.batch_len) { return; }
+    let tid = lid.x;
+    let kv_mul = params.n_heads / params.n_kv_heads;
+    let kv_h = h / kv_mul;
+    let q_dim = params.n_heads * params.head_dim;
+    let kv_dim = params.n_kv_heads * params.head_dim;
+    let q_base = b * q_dim + h * params.head_dim;
+    let scale = 1.0 / sqrt(f32(params.head_dim));
+    let seq_len = params.start_pos + b + 1u;
+
+    var max_val: f32 = -1e30;
+    var t = tid;
+    loop {
+        if (t >= seq_len) { break; }
+        let k_base = t * kv_dim + kv_h * params.head_dim;
+        var dot: f32 = 0.0;
+        for (var d: u32 = 0u; d < params.head_dim; d = d + 1u) {
+            dot += q[q_base + d] * k_cache[k_base + d];
+        }
+        let sc = dot * scale;
+        scores[t] = sc;
+        if (sc > max_val) { max_val = sc; }
+        t += 64u;
+    }
+    reduce_buf[tid] = max_val;
+    workgroupBarrier();
+    var stride = 32u;
+    loop {
+        if (stride == 0u) { break; }
+        if (tid < stride && reduce_buf[tid + stride] > reduce_buf[tid]) {
+            reduce_buf[tid] = reduce_buf[tid + stride];
+        }
+        workgroupBarrier();
+        stride = stride >> 1u;
+    }
+    let global_max = reduce_buf[0];
+
+    var exp_sum: f32 = 0.0;
+    t = tid;
+    loop {
+        if (t >= seq_len) { break; }
+        let e = exp(scores[t] - global_max);
+        scores[t] = e;
+        exp_sum += e;
+        t += 64u;
+    }
+    reduce_buf[tid] = exp_sum;
+    workgroupBarrier();
+    stride = 32u;
+    loop {
+        if (stride == 0u) { break; }
+        if (tid < stride) { reduce_buf[tid] += reduce_buf[tid + stride]; }
+        workgroupBarrier();
+        stride = stride >> 1u;
+    }
+    let inv_sum = 1.0 / max(reduce_buf[0], 1e-12);
+
+    var d = tid;
+    loop {
+        if (d >= params.head_dim) { break; }
+        var acc: f32 = 0.0;
+        for (var tt: u32 = 0u; tt < seq_len; tt = tt + 1u) {
+            let v_base = tt * kv_dim + kv_h * params.head_dim;
+            acc += (scores[tt] * inv_sum) * v_cache[v_base + d];
+        }
+        out[q_base + d] = acc;
+        d += 64u;
+    }
+}
+`;
+
+export const SHADER_LORA_DELTA_BATCH = /* wgsl */ `
+struct LoraBatchParams {
+    in_dim: u32,
+    out_dim: u32,
+    rank: u32,
+    scale: f32,
+    batch_len: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+}
+@group(0) @binding(0) var<uniform> params: LoraBatchParams;
+@group(0) @binding(1) var<storage, read> lora_a: array<f32>;
+@group(0) @binding(2) var<storage, read> lora_b: array<f32>;
+@group(0) @binding(3) var<storage, read> x: array<f32>;
+@group(0) @binding(4) var<storage, read_write> y: array<f32>;
+var<workgroup> a_proj: array<f32, 64>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wg_id: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let tid = lid.x;
+    let b = wg_id.z;
+    if (b >= params.batch_len) { return; }
+    let x_base = b * params.in_dim;
+    if (tid < params.rank && tid < 64u) {
+        let a_base = tid * params.in_dim;
+        var s: f32 = 0.0;
+        for (var i: u32 = 0u; i < params.in_dim; i = i + 1u) {
+            s += lora_a[a_base + i] * x[x_base + i];
+        }
+        a_proj[tid] = s * params.scale;
+    }
+    workgroupBarrier();
+
+    let row = (wg_id.x + wg_id.y * 65535u) * 64u + tid;
+    if (row >= params.out_dim) { return; }
+    let b_base = row * params.rank;
+    var acc: f32 = 0.0;
+    let r_lim = min(params.rank, 64u);
+    for (var r: u32 = 0u; r < r_lim; r = r + 1u) {
+        acc += lora_b[b_base + r] * a_proj[r];
+    }
+    y[b * params.out_dim + row] += acc;
+}
+`;
+
+const BATCH_MAT_HEADER = /* wgsl */ `
+struct BatchMatParams { rows: u32, blocks_per_row: u32, cols: u32, batch_len: u32 }
+@group(0) @binding(0) var<uniform> params: BatchMatParams;
+@group(0) @binding(1) var<storage, read> weights: array<u32>;
+@group(0) @binding(2) var<storage, read> x: array<f32>;
+@group(0) @binding(3) var<storage, read_write> y: array<f32>;
+var<workgroup> shared_sum: array<array<f32, 8>, 64>;
+${COMMON_BYTE_HELPERS}
+`;
+
+export const SHADER_MATMUL_Q4_K_BATCH = /* wgsl */ `
+${BATCH_MAT_HEADER}
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wg_id: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let row = wg_id.x + wg_id.y * 65535u;
+    let t_base = wg_id.z * 8u;
+    if (row >= params.rows || t_base >= params.batch_len) { return; }
+    let t_cnt = min(8u, params.batch_len - t_base);
+    let tid = lid.x;
+    let l = tid & 31u;
+    let half_j = tid >> 5u;
+    let row_byte_base = row * params.blocks_per_row * 144u;
+    var acc: array<f32, 8>;
+
+    for (var blk: u32 = 0u; blk < params.blocks_per_row; blk = blk + 1u) {
+        let bb = row_byte_base + blk * 144u;
+        let d = read_f16(&weights, bb);
+        let dmin = read_f16(&weights, bb + 2u);
+        let x_base = blk * 256u;
+
+        for (var k: u32 = 0u; k < 2u; k = k + 1u) {
+            let j = half_j * 2u + k;
+            let is0 = j * 2u;
+            let is1 = is0 + 1u;
+            var sc0: u32 = 0u; var mn0: u32 = 0u;
+            var sc1: u32 = 0u; var mn1: u32 = 0u;
+            if (is0 < 4u) {
+                sc0 = read_u8(&weights, bb + 4u + is0) & 63u;
+                mn0 = read_u8(&weights, bb + 4u + is0 + 4u) & 63u;
+                sc1 = read_u8(&weights, bb + 4u + is1) & 63u;
+                mn1 = read_u8(&weights, bb + 4u + is1 + 4u) & 63u;
+            } else {
+                let b_is0 = read_u8(&weights, bb + 4u + is0 + 4u);
+                sc0 = (b_is0 & 0x0Fu) | ((read_u8(&weights, bb + 4u + is0 - 4u) >> 6u) << 4u);
+                mn0 = (b_is0 >> 4u) | ((read_u8(&weights, bb + 4u + is0) >> 6u) << 4u);
+                let b_is1 = read_u8(&weights, bb + 4u + is1 + 4u);
+                sc1 = (b_is1 & 0x0Fu) | ((read_u8(&weights, bb + 4u + is1 - 4u) >> 6u) << 4u);
+                mn1 = (b_is1 >> 4u) | ((read_u8(&weights, bb + 4u + is1) >> 6u) << 4u);
+            }
+            let qb = read_u8(&weights, bb + 16u + j * 32u + l);
+            let w0 = d * f32(sc0) * f32(qb & 0x0Fu) - dmin * f32(mn0);
+            let w1 = d * f32(sc1) * f32(qb >> 4u) - dmin * f32(mn1);
+            let x_sub = x_base + j * 64u;
+            for (var tb: u32 = 0u; tb < t_cnt; tb = tb + 1u) {
+                let x_off = (t_base + tb) * params.cols + x_sub;
+                acc[tb] += w0 * x[x_off + l] + w1 * x[x_off + 32u + l];
+            }
+        }
+    }
+    for (var tb: u32 = 0u; tb < t_cnt; tb = tb + 1u) {
+        shared_sum[tid][tb] = acc[tb];
+    }
+    workgroupBarrier();
+    var stride = 32u;
+    loop {
+        if (stride == 0u) { break; }
+        if (tid < stride) {
+            for (var tb: u32 = 0u; tb < t_cnt; tb = tb + 1u) {
+                shared_sum[tid][tb] += shared_sum[tid + stride][tb];
+            }
+        }
+        workgroupBarrier();
+        stride = stride >> 1u;
+    }
+    if (tid == 0u) {
+        for (var tb: u32 = 0u; tb < t_cnt; tb = tb + 1u) {
+            y[(t_base + tb) * params.rows + row] = shared_sum[0][tb];
+        }
+    }
+}
+`;
+
+export const SHADER_MATMUL_Q6_K_BATCH = /* wgsl */ `
+${BATCH_MAT_HEADER}
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wg_id: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let row = wg_id.x + wg_id.y * 65535u;
+    let t_base = wg_id.z * 8u;
+    if (row >= params.rows || t_base >= params.batch_len) { return; }
+    let t_cnt = min(8u, params.batch_len - t_base);
+    let tid = lid.x;
+    let l = tid & 31u;
+    let n = tid >> 5u;
+    let row_byte_base = row * params.blocks_per_row * 210u;
+    var acc: array<f32, 8>;
+
+    for (var blk: u32 = 0u; blk < params.blocks_per_row; blk = blk + 1u) {
+        let bb = row_byte_base + blk * 210u;
+        let d = read_f16(&weights, bb + 208u);
+        let y_off = blk * 256u + n * 128u;
+        let ql_off = bb + n * 64u;
+        let qh_off = bb + 128u + n * 32u;
+        let sc_off = bb + 192u + n * 8u;
+        let is_idx = l >> 4u;
+
+        let ql0 = read_u8(&weights, ql_off + l);
+        let ql32 = read_u8(&weights, ql_off + 32u + l);
+        let qh = read_u8(&weights, qh_off + l);
+
+        let w0 = d * read_i8(&weights, sc_off + is_idx) * f32(i32((ql0 & 0x0Fu) | ((qh & 3u) << 4u)) - 32);
+        let w1 = d * read_i8(&weights, sc_off + is_idx + 2u) * f32(i32((ql32 & 0x0Fu) | (((qh >> 2u) & 3u) << 4u)) - 32);
+        let w2 = d * read_i8(&weights, sc_off + is_idx + 4u) * f32(i32((ql0 >> 4u) | (((qh >> 4u) & 3u) << 4u)) - 32);
+        let w3 = d * read_i8(&weights, sc_off + is_idx + 6u) * f32(i32((ql32 >> 4u) | (((qh >> 6u) & 3u) << 4u)) - 32);
+
+        for (var tb: u32 = 0u; tb < t_cnt; tb = tb + 1u) {
+            let x_off = (t_base + tb) * params.cols + y_off;
+            acc[tb] += w0 * x[x_off + l] + w1 * x[x_off + 32u + l] + w2 * x[x_off + 64u + l] + w3 * x[x_off + 96u + l];
+        }
+    }
+    for (var tb: u32 = 0u; tb < t_cnt; tb = tb + 1u) {
+        shared_sum[tid][tb] = acc[tb];
+    }
+    workgroupBarrier();
+    var stride = 32u;
+    loop {
+        if (stride == 0u) { break; }
+        if (tid < stride) {
+            for (var tb: u32 = 0u; tb < t_cnt; tb = tb + 1u) {
+                shared_sum[tid][tb] += shared_sum[tid + stride][tb];
+            }
+        }
+        workgroupBarrier();
+        stride = stride >> 1u;
+    }
+    if (tid == 0u) {
+        for (var tb: u32 = 0u; tb < t_cnt; tb = tb + 1u) {
+            y[(t_base + tb) * params.rows + row] = shared_sum[0][tb];
+        }
+    }
+}
+`;
+
+export const SHADER_MATMUL_Q5_0_BATCH = /* wgsl */ `
+${BATCH_MAT_HEADER}
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wg_id: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let tid = lid.x;
+    let row_in_wg = tid >> 4u;
+    let lane = tid & 15u;
+    let wg_linear = wg_id.x + wg_id.y * 65535u;
+    let row = wg_linear * 4u + row_in_wg;
+    let t_base = wg_id.z * 8u;
+    if (t_base >= params.batch_len) { return; }
+    let t_cnt = min(8u, params.batch_len - t_base);
+    let row_valid = row < params.rows;
+    let row_byte_base = row * params.blocks_per_row * 22u;
+    var acc: array<f32, 8>;
+
+    if (row_valid) {
+        var blk = lane;
+        loop {
+            if (blk >= params.blocks_per_row) { break; }
+            let bb = row_byte_base + blk * 22u;
+            let d = read_f16(&weights, bb);
+            let qh = read_u32_unaligned(&weights, bb + 2u);
+            let xb = blk * 32u;
+            for (var j: u32 = 0u; j < 16u; j = j + 1u) {
+                let qb = read_u8(&weights, bb + 6u + j);
+                let xh0 = ((qh >> j) & 1u) << 4u;
+                let xh1 = ((qh >> (j + 16u)) & 1u) << 4u;
+                let w0 = d * f32(i32((qb & 0x0Fu) | xh0) - 16);
+                let w1 = d * f32(i32((qb >> 4u) | xh1) - 16);
+                for (var tb: u32 = 0u; tb < t_cnt; tb = tb + 1u) {
+                    let x_off = (t_base + tb) * params.cols + xb;
+                    acc[tb] += w0 * x[x_off + j] + w1 * x[x_off + 16u + j];
+                }
+            }
+            blk += 16u;
+        }
+    }
+    for (var tb: u32 = 0u; tb < t_cnt; tb = tb + 1u) { shared_sum[tid][tb] = acc[tb]; }
+    workgroupBarrier();
+    if (lane < 8u) { for (var tb: u32 = 0u; tb < t_cnt; tb = tb + 1u) { shared_sum[tid][tb] += shared_sum[tid + 8u][tb]; } }
+    workgroupBarrier();
+    if (lane < 4u) { for (var tb: u32 = 0u; tb < t_cnt; tb = tb + 1u) { shared_sum[tid][tb] += shared_sum[tid + 4u][tb]; } }
+    workgroupBarrier();
+    if (lane < 2u) { for (var tb: u32 = 0u; tb < t_cnt; tb = tb + 1u) { shared_sum[tid][tb] += shared_sum[tid + 2u][tb]; } }
+    workgroupBarrier();
+    if (lane == 0u && row_valid) {
+        for (var tb: u32 = 0u; tb < t_cnt; tb = tb + 1u) {
+            y[(t_base + tb) * params.rows + row] = shared_sum[tid][tb] + shared_sum[tid + 1u][tb];
+        }
+    }
+}
+`;
+
+export const SHADER_MATMUL_Q8_0_BATCH = /* wgsl */ `
+${BATCH_MAT_HEADER}
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wg_id: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let tid = lid.x;
+    let row_in_wg = tid >> 3u;
+    let lane = tid & 7u;
+    let wg_linear = wg_id.x + wg_id.y * 65535u;
+    let row = wg_linear * 8u + row_in_wg;
+    let t_base = wg_id.z * 8u;
+    if (t_base >= params.batch_len) { return; }
+    let t_cnt = min(8u, params.batch_len - t_base);
+    let row_valid = row < params.rows;
+    let row_byte_base = row * params.blocks_per_row * 34u;
+    var acc: array<f32, 8>;
+
+    if (row_valid) {
+        var blk = lane;
+        loop {
+            if (blk >= params.blocks_per_row) { break; }
+            let bb = row_byte_base + blk * 34u;
+            let d = read_f16(&weights, bb);
+            let xb = blk * 32u;
+            for (var g: u32 = 0u; g < 8u; g = g + 1u) {
+                let j = g * 4u;
+                let w4 = read_u32_unaligned(&weights, bb + 2u + j);
+                let q0 = d * f32(i32(w4 << 24u) >> 24);
+                let q1 = d * f32(i32(w4 << 16u) >> 24);
+                let q2 = d * f32(i32(w4 << 8u) >> 24);
+                let q3 = d * f32(i32(w4) >> 24);
+                for (var tb: u32 = 0u; tb < t_cnt; tb = tb + 1u) {
+                    let x_off = (t_base + tb) * params.cols + xb + j;
+                    acc[tb] += q0 * x[x_off] + q1 * x[x_off + 1u] + q2 * x[x_off + 2u] + q3 * x[x_off + 3u];
+                }
+            }
+            blk += 8u;
+        }
+    }
+    for (var tb: u32 = 0u; tb < t_cnt; tb = tb + 1u) { shared_sum[tid][tb] = acc[tb]; }
+    workgroupBarrier();
+    if (lane < 4u) { for (var tb: u32 = 0u; tb < t_cnt; tb = tb + 1u) { shared_sum[tid][tb] += shared_sum[tid + 4u][tb]; } }
+    workgroupBarrier();
+    if (lane < 2u) { for (var tb: u32 = 0u; tb < t_cnt; tb = tb + 1u) { shared_sum[tid][tb] += shared_sum[tid + 2u][tb]; } }
+    workgroupBarrier();
+    if (lane == 0u && row_valid) {
+        for (var tb: u32 = 0u; tb < t_cnt; tb = tb + 1u) {
+            y[(t_base + tb) * params.rows + row] = shared_sum[tid][tb] + shared_sum[tid + 1u][tb];
+        }
+    }
+}
+`;
+
+export const SHADER_MATMUL_IQ4_NL_BATCH = /* wgsl */ `
+${BATCH_MAT_HEADER}
+const KVALUES_IQ4NL = array<f32, 16>(
+    -127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0,
+    1.0, 13.0, 25.0, 38.0, 53.0, 69.0, 89.0, 113.0
+);
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wg_id: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let tid = lid.x;
+    let row_in_wg = tid >> 4u;
+    let lane = tid & 15u;
+    let wg_linear = wg_id.x + wg_id.y * 65535u;
+    let row = wg_linear * 4u + row_in_wg;
+    let t_base = wg_id.z * 8u;
+    if (t_base >= params.batch_len) { return; }
+    let t_cnt = min(8u, params.batch_len - t_base);
+    let row_valid = row < params.rows;
+    let row_byte_base = row * params.blocks_per_row * 18u;
+    var acc: array<f32, 8>;
+
+    if (row_valid) {
+        var blk = lane;
+        loop {
+            if (blk >= params.blocks_per_row) { break; }
+            let bb = row_byte_base + blk * 18u;
+            let d = read_f16(&weights, bb);
+            let xb = blk * 32u;
+            for (var j: u32 = 0u; j < 16u; j = j + 1u) {
+                let qb = read_u8(&weights, bb + 2u + j);
+                let w0 = d * KVALUES_IQ4NL[qb & 0x0Fu];
+                let w1 = d * KVALUES_IQ4NL[qb >> 4u];
+                for (var tb: u32 = 0u; tb < t_cnt; tb = tb + 1u) {
+                    let x_off = (t_base + tb) * params.cols + xb;
+                    acc[tb] += w0 * x[x_off + j] + w1 * x[x_off + 16u + j];
+                }
+            }
+            blk += 16u;
+        }
+    }
+    for (var tb: u32 = 0u; tb < t_cnt; tb = tb + 1u) { shared_sum[tid][tb] = acc[tb]; }
+    workgroupBarrier();
+    if (lane < 8u) { for (var tb: u32 = 0u; tb < t_cnt; tb = tb + 1u) { shared_sum[tid][tb] += shared_sum[tid + 8u][tb]; } }
+    workgroupBarrier();
+    if (lane < 4u) { for (var tb: u32 = 0u; tb < t_cnt; tb = tb + 1u) { shared_sum[tid][tb] += shared_sum[tid + 4u][tb]; } }
+    workgroupBarrier();
+    if (lane < 2u) { for (var tb: u32 = 0u; tb < t_cnt; tb = tb + 1u) { shared_sum[tid][tb] += shared_sum[tid + 2u][tb]; } }
+    workgroupBarrier();
+    if (lane == 0u && row_valid) {
+        for (var tb: u32 = 0u; tb < t_cnt; tb = tb + 1u) {
+            y[(t_base + tb) * params.rows + row] = shared_sum[tid][tb] + shared_sum[tid + 1u][tb];
+        }
+    }
+}
+`;
+

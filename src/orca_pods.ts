@@ -141,7 +141,7 @@ export function podArtifactFilename(tierId: string, pod: OrcaPodId): string {
       return `orca-nano-${pod}-0.5b-q4_k_m.gguf`;
     case "orca-mini":
     case "orca-omni":
-      return `orca-mini-${pod}-1.5b-q4_k_m.gguf`;
+      return `orca-${pod}-1-5b-q4_k_m.gguf`;
     default:
       return `orca-xs-${pod}-135m-q4_k_m.gguf`;
   }

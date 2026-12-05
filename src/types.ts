@@ -59,8 +59,16 @@ export interface GenerateOpts {
   maxTokens?: number;
   temperature?: number;
   topP?: number;
+  think?: boolean;
   verify?: boolean;
+  retries?: number;
+  relay?: boolean;
+  pod?: string;
+  folio?: string;
+  noScout?: boolean;
+  useWeb?: boolean;
   useMemory?: boolean;
+  verbose?: boolean;
   lora?: string;
   history?: ChatTurn[];
   signal?: AbortSignal;
