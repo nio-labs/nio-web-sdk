@@ -1,31 +1,158 @@
-import type { CatalogEntry } from "./types.js";
+import { ORCA_PODS } from "./orca_pods.js";
+import { OWL_FOLIOS } from "./owl_folios.js";
+import type { ArtifactSpec, CatalogEntry } from "./types.js";
+
+const GH_BASE = "https://github.com/nio-labs/nio-xs-models/releases/latest/download";
+
+function makeOrcaFleet(
+  leadId: string,
+  leadFilename: string,
+  leadMb: number,
+  podPrefix: string,
+  podSizeLabel: string,
+  podMb: number
+): ArtifactSpec[] {
+  const list: ArtifactSpec[] = [
+    {
+      id: leadId,
+      filename: leadFilename,
+      url: `${GH_BASE}/${leadFilename}`,
+      sha256: "",
+      sizeBytes: leadMb * 1024 * 1024,
+    },
+  ];
+  for (const pod of ORCA_PODS) {
+    const filename = `${podPrefix}-${pod}-${podSizeLabel}-q4_k_m.gguf`;
+    list.push({
+      id: `${podPrefix}-${pod}-${podSizeLabel}`,
+      filename,
+      url: `${GH_BASE}/${filename}`,
+      sha256: "",
+      sizeBytes: podMb * 1024 * 1024,
+    });
+  }
+  return list;
+}
 
 /**
- * Default browser catalog matching `crates/sdk/src/catalog.ts`.
- * Mobile browsers (~1–1.5 GB tab cap) target `orca-xs`, `mink-xs`, `mink-s`, and `owl-xs`;
- * desktop WebGPU browsers can also run `mink-1.5b` and `mink-pro-3b`.
+ * Default browser catalog covering Orca (`XS`, `S`, `Nano`, `Mini`, `Omni`, `Pack`),
+ * Mink (`XS`, `S`, `1.5B`, `Pro 3B`), Owl (`XS`, `0.5B`), and `mink_loras`.
  */
 export const DEFAULT_WEB_CATALOG: Omit<CatalogEntry, "installed">[] = [
   {
     id: "orca-xs",
-    name: "Orca XS (135M Micro-Pod Fleet)",
+    name: "Orca XS (135M×13 Pod Fleet)",
     family: "orca",
-    approxSizeMb: 95,
+    approxSizeMb: 1235,
     recommendedRamMb: 300,
     webCompatible: true,
     mobileCompatible: true,
     preferredWebBackend: "wasm-simd",
     description:
-      "Ultra-light 135M sequential micro-pod fleet (Lead + specialist pods); smooth on mobile browsers.",
-    artifacts: [
-      {
-        id: "orca-xs-lead-135m",
-        filename: "orca-xs-lead-135m-q4_k_m.gguf",
-        url: "https://github.com/nio-labs/nio-xs-models/releases/latest/download/orca-xs-lead-135m-q4_k_m.gguf",
-        sha256: "",
-        sizeBytes: 95 * 1024 * 1024,
-      },
-    ],
+      "Ultra-light 135M sequential micro-pod fleet (1 Lead + 12 specialist pods); ~300 MB active RAM.",
+    artifacts: makeOrcaFleet(
+      "orca-xs-lead-135m",
+      "orca-xs-lead-135m-q4_k_m.gguf",
+      95,
+      "orca-xs",
+      "135m",
+      95
+    ),
+  },
+  {
+    id: "orca-s",
+    name: "Orca S (135M Lead + 12×0.5B Pods)",
+    family: "orca",
+    approxSizeMb: 4655,
+    recommendedRamMb: 750,
+    webCompatible: true,
+    mobileCompatible: true,
+    preferredWebBackend: "wasm-simd",
+    description: "135M fast router Lead paired with 12×0.5B Nano specialist pods.",
+    artifacts: makeOrcaFleet(
+      "orca-xs-lead-135m",
+      "orca-xs-lead-135m-q4_k_m.gguf",
+      95,
+      "orca-nano",
+      "0.5b",
+      380
+    ),
+  },
+  {
+    id: "orca-nano",
+    name: "Orca Nano (0.5B×13 Pod Fleet)",
+    family: "orca",
+    approxSizeMb: 4940,
+    recommendedRamMb: 900,
+    webCompatible: true,
+    mobileCompatible: true,
+    preferredWebBackend: "webgpu",
+    description: "0.5B Q4_K_M Lead + 12 specialist compiler & reasoning pods.",
+    artifacts: makeOrcaFleet(
+      "orca-nano-lead-0.5b",
+      "orca-nano-lead-0.5b-q4_k_m.gguf",
+      380,
+      "orca-nano",
+      "0.5b",
+      380
+    ),
+  },
+  {
+    id: "orca-mini",
+    name: "Orca Mini (1.5B×13 Pod Fleet)",
+    family: "orca",
+    approxSizeMb: 12220,
+    recommendedRamMb: 2400,
+    webCompatible: true,
+    mobileCompatible: false,
+    preferredWebBackend: "webgpu",
+    description: "1.5B Q4_K_M Lead + 12 specialist coding & reasoning pods (Desktop WebGPU).",
+    artifacts: makeOrcaFleet(
+      "orca-mini-lead-1.5b",
+      "orca-mini-lead-1.5b-q4_k_m.gguf",
+      940,
+      "orca-mini",
+      "1.5b",
+      940
+    ),
+  },
+  {
+    id: "orca-omni",
+    name: "Orca Omni (0.5B Lead + 12×1.5B Pods)",
+    family: "orca",
+    approxSizeMb: 11660,
+    recommendedRamMb: 2000,
+    webCompatible: true,
+    mobileCompatible: false,
+    preferredWebBackend: "webgpu",
+    description: "Hybrid 0.5B fast Lead router + 12×1.5B heavy escalation pods.",
+    artifacts: makeOrcaFleet(
+      "orca-nano-lead-0.5b",
+      "orca-nano-lead-0.5b-q4_k_m.gguf",
+      380,
+      "orca-mini",
+      "1.5b",
+      940
+    ),
+  },
+  {
+    id: "orca-pack",
+    name: "Orca Pack (1.5B Lead + 12×0.5B Pods)",
+    family: "orca",
+    approxSizeMb: 5500,
+    recommendedRamMb: 2000,
+    webCompatible: true,
+    mobileCompatible: false,
+    preferredWebBackend: "webgpu",
+    description: "Mixture-of-Agents fleet: 1.5B Lead orchestrating 12×0.5B specialist pods.",
+    artifacts: makeOrcaFleet(
+      "orca-mini-lead-1.5b",
+      "orca-mini-lead-1.5b-q4_k_m.gguf",
+      940,
+      "orca-nano",
+      "0.5b",
+      380
+    ),
   },
   {
     id: "mink-xs",
@@ -41,7 +168,7 @@ export const DEFAULT_WEB_CATALOG: Omit<CatalogEntry, "installed">[] = [
       {
         id: "mink-xs-scout-135m",
         filename: "mink-xs-scout-135m-q4_k_m.gguf",
-        url: "https://github.com/nio-labs/nio-xs-models/releases/latest/download/mink-xs-scout-135m-q4_k_m.gguf",
+        url: `${GH_BASE}/mink-xs-scout-135m-q4_k_m.gguf`,
         sha256: "",
         sizeBytes: 85 * 1024 * 1024,
       },
@@ -61,7 +188,7 @@ export const DEFAULT_WEB_CATALOG: Omit<CatalogEntry, "installed">[] = [
       {
         id: "mink-s-reflex-0.5b",
         filename: "mink-s-reflex-0.5b-iq3_xxs.gguf",
-        url: "https://github.com/nio-labs/nio-xs-models/releases/latest/download/mink-s-reflex-0.5b-iq3_xxs.gguf",
+        url: `${GH_BASE}/mink-s-reflex-0.5b-iq3_xxs.gguf`,
         sha256: "",
         sizeBytes: 280 * 1024 * 1024,
       },
@@ -82,14 +209,14 @@ export const DEFAULT_WEB_CATALOG: Omit<CatalogEntry, "installed">[] = [
       {
         id: "mink-scout-0.5b",
         filename: "mink-scout-0.5b-q4_k_m.gguf",
-        url: "https://github.com/nio-labs/nio-xs-models/releases/latest/download/mink-scout-0.5b-q4_k_m.gguf",
+        url: `${GH_BASE}/mink-scout-0.5b-q4_k_m.gguf`,
         sha256: "",
         sizeBytes: 380 * 1024 * 1024,
       },
       {
         id: "mink-builder-1.5b",
         filename: "mink-builder-1.5b-q4_k_m.gguf",
-        url: "https://github.com/nio-labs/nio-xs-models/releases/latest/download/mink-builder-1.5b-q4_k_m.gguf",
+        url: `${GH_BASE}/mink-builder-1.5b-q4_k_m.gguf`,
         sha256: "",
         sizeBytes: 940 * 1024 * 1024,
       },
@@ -109,7 +236,7 @@ export const DEFAULT_WEB_CATALOG: Omit<CatalogEntry, "installed">[] = [
       {
         id: "mink-pro-3b",
         filename: "mink-pro-3b-q4_k_m.gguf",
-        url: "https://github.com/nio-labs/nio-xs-models/releases/latest/download/mink-pro-3b-q4_k_m.gguf",
+        url: `${GH_BASE}/mink-pro-3b-q4_k_m.gguf`,
         sha256: "",
         sizeBytes: 1950 * 1024 * 1024,
       },
@@ -129,7 +256,7 @@ export const DEFAULT_WEB_CATALOG: Omit<CatalogEntry, "installed">[] = [
       {
         id: "owl-xs-135m",
         filename: "owl-xs-135m-q4_k_m.gguf",
-        url: "https://github.com/nio-labs/nio-xs-models/releases/latest/download/owl-xs-135m-q4_k_m.gguf",
+        url: `${GH_BASE}/owl-xs-135m-q4_k_m.gguf`,
         sha256: "",
         sizeBytes: 85 * 1024 * 1024,
       },
@@ -149,22 +276,236 @@ export const DEFAULT_WEB_CATALOG: Omit<CatalogEntry, "installed">[] = [
       {
         id: "owl-0.5b",
         filename: "owl-0.5b-q4_k_m.gguf",
-        url: "https://github.com/nio-labs/nio-xs-models/releases/latest/download/owl-0.5b-q4_k_m.gguf",
+        url: `${GH_BASE}/owl-0.5b-q4_k_m.gguf`,
         sha256: "",
         sizeBytes: 350 * 1024 * 1024,
       },
     ],
   },
   {
-    id: "mink_loras",
-    name: "Mink LoRA Adapter Pack",
-    family: "lora_bundle",
-    approxSizeMb: 120,
-    recommendedRamMb: 128,
+    id: "viper",
+    name: "Viper (100M Terminal Striker)",
+    family: "companion",
+    approxSizeMb: 62,
+    recommendedRamMb: 200,
     webCompatible: true,
     mobileCompatible: true,
     preferredWebBackend: "wasm-simd",
-    description: "Domain-specialized GGUF LoRA adapters for Mink tiers.",
-    artifacts: [],
+    description: "Tactical terminal striker (Q4_0, 62 MB) for fast shell & CLI hints.",
+    artifacts: [
+      {
+        id: "viper",
+        filename: "viper.Q4_0.gguf",
+        url: "https://github.com/nio-labs/nio-xs-models/releases/download/v0.1.0/viper.Q4_0.gguf",
+        sha256: "58633aa691b80840dc85586cf2cb8616deff480c64ddf406bf848db749ecc3d4",
+        sizeBytes: 64_684_160,
+      },
+    ],
+  },
+  {
+    id: "skate",
+    name: "Skate (135M Ambient Companion)",
+    family: "companion",
+    approxSizeMb: 83,
+    recommendedRamMb: 240,
+    webCompatible: true,
+    mobileCompatible: true,
+    preferredWebBackend: "webgpu",
+    description: "SmolLM2-135M ambient desk companion for quick local Q&A.",
+    artifacts: [
+      {
+        id: "skate",
+        filename: "skate.vmicrolm-vector.gguf",
+        url: "https://github.com/nio-labs/nio-xs-models/releases/download/v0.2.6/skate.vmicrolm-vector.gguf",
+        sha256: "a00921dca072e640bb1f9730a95e3d88ed843cba3dd0a5648a6fd5e3e9e3d86b",
+        sizeBytes: 86_957_792,
+      },
+    ],
+  },
+  {
+    id: "manta",
+    name: "Manta (0.5B Systems Guru)",
+    family: "companion",
+    approxSizeMb: 318,
+    recommendedRamMb: 640,
+    webCompatible: true,
+    mobileCompatible: true,
+    preferredWebBackend: "webgpu",
+    description: "Qwen2.5-0.5B systems guru & DAG architect companion.",
+    artifacts: [
+      {
+        id: "manta",
+        filename: "manta.vmicrolm-vector.gguf",
+        url: "https://github.com/nio-labs/nio-xs-models/releases/download/v0.2.7/manta.vmicrolm-vector.gguf",
+        sha256: "fa981bab81c7cb32a7072dfd193f1e03f988eb800d7e6773a03b69c861d452a5",
+        sizeBytes: 333_360_320,
+      },
+    ],
+  },
+  {
+    id: "beluga",
+    name: "Beluga (1.5B Lead Architect)",
+    family: "companion",
+    approxSizeMb: 610,
+    recommendedRamMb: 1100,
+    webCompatible: true,
+    mobileCompatible: false,
+    preferredWebBackend: "webgpu",
+    description: "Qwen2.5-1.5B sovereign lead architect (v-µLM Companion).",
+    artifacts: [
+      {
+        id: "beluga",
+        filename: "beluga.vmicrolm-vector.gguf",
+        url: "https://github.com/nio-labs/nio-xs-models/releases/download/v0.3.0/beluga.vmicrolm-vector.gguf",
+        sha256: "d2d4642d36b907c8658301208e8cd4ab3c6d72051a37a780ebc35a56ff83d5ba",
+        sizeBytes: 639_362_560,
+      },
+    ],
+  },
+  {
+    id: "blue",
+    name: "Blue (Phi-3.5 Reflex Lead)",
+    family: "companion",
+    approxSizeMb: 1430,
+    recommendedRamMb: 2100,
+    webCompatible: true,
+    mobileCompatible: false,
+    preferredWebBackend: "webgpu",
+    description: "Phi-3.5-mini-instruct sovereign reflex lead (Desktop WebGPU).",
+    artifacts: [
+      {
+        id: "blue",
+        filename: "blue.vmicrolm-reflex.gguf",
+        url: "https://github.com/nio-labs/nio-xs-models/releases/download/v0.3.1/blue.vmicrolm-reflex.gguf",
+        sha256: "6b673f5a2ed71eced7b6cc947beccf3cf3f669eb25d6e6233c48e47e11e9bb32",
+        sizeBytes: 1_499_437_216,
+      },
+    ],
+  },
+  {
+    id: "cheetah",
+    name: "Cheetah (1.5B Code Sprinter)",
+    family: "companion",
+    approxSizeMb: 1066,
+    recommendedRamMb: 1700,
+    webCompatible: true,
+    mobileCompatible: false,
+    preferredWebBackend: "webgpu",
+    description: "Qwen2.5-Coder-1.5B sovereign sub-20ms code sprinter.",
+    artifacts: [
+      {
+        id: "cheetah",
+        filename: "cheetah.1.5b-q4km.gguf",
+        url: "https://github.com/nio-labs/nio-xs-models/releases/download/v0.4.0/cheetah.1.5b-q4km.gguf",
+        sha256: "cc324af070c2ecbfd324a30884d2f951a7ff756aba85cb811a6ec436933bb046",
+        sizeBytes: 1_117_320_768,
+      },
+    ],
+  },
+  {
+    id: "tiger",
+    name: "Tiger (3B Vibe Coder)",
+    family: "companion",
+    approxSizeMb: 2007,
+    recommendedRamMb: 2900,
+    webCompatible: true,
+    mobileCompatible: false,
+    preferredWebBackend: "webgpu",
+    description: "Qwen2.5-Coder-3B sovereign vibe coder & daily workhorse.",
+    artifacts: [
+      {
+        id: "tiger",
+        filename: "tiger.3b-q4km.gguf",
+        url: "https://github.com/nio-labs/nio-xs-models/releases/download/v0.4.1/tiger.3b-q4km.gguf",
+        sha256: "724fb256bec1ff062b2f65e4569e871ad2e95ab2a3989723d1769c54294730b7",
+        sizeBytes: 2_104_932_800,
+      },
+    ],
+  },
+  {
+    id: "fox",
+    name: "Fox (3B Articulate Mentor)",
+    family: "companion",
+    approxSizeMb: 2007,
+    recommendedRamMb: 2900,
+    webCompatible: true,
+    mobileCompatible: false,
+    preferredWebBackend: "webgpu",
+    description: "Qwen2.5-Coder-3B articulate mentor & pair programmer.",
+    artifacts: [
+      {
+        id: "fox",
+        filename: "fox.3b-q4km.gguf",
+        url: "https://github.com/nio-labs/nio-xs-models/releases/download/v0.4.1/tiger.3b-q4km.gguf",
+        sha256: "724fb256bec1ff062b2f65e4569e871ad2e95ab2a3989723d1769c54294730b7",
+        sizeBytes: 2_104_932_800,
+      },
+    ],
+  },
+  {
+    id: "rabbit",
+    name: "Rabbit (3B Deep Thinker)",
+    family: "companion",
+    approxSizeMb: 2007,
+    recommendedRamMb: 2900,
+    webCompatible: true,
+    mobileCompatible: false,
+    preferredWebBackend: "webgpu",
+    description: "Qwen2.5-Coder-3B deep thinker & root-cause detective.",
+    artifacts: [
+      {
+        id: "rabbit",
+        filename: "rabbit.3b-q4km.gguf",
+        url: "https://github.com/nio-labs/nio-xs-models/releases/download/v0.4.1/tiger.3b-q4km.gguf",
+        sha256: "724fb256bec1ff062b2f65e4569e871ad2e95ab2a3989723d1769c54294730b7",
+        sizeBytes: 2_104_932_800,
+      },
+    ],
+  },
+  {
+    id: "owl-folios",
+    name: "Owl Folio Pack (6 Personas)",
+    family: "lora_bundle",
+    approxSizeMb: 48,
+    recommendedRamMb: 64,
+    webCompatible: true,
+    mobileCompatible: true,
+    preferredWebBackend: "webgpu",
+    description:
+      "6 Owl Folio adapters (folio-kids, folio-encyclopedia, folio-finance, folio-analyst, folio-novel, folio-romance).",
+    artifacts: OWL_FOLIOS.map((folio) => ({
+      id: `owl-0.5b.${folio}`,
+      filename: `owl-0.5b.${folio}.tar.gz`,
+      url: `https://github.com/nio-labs/nio-xs-models/releases/download/v0.8.0/owl-0.5b.${folio}.tar.gz`,
+      sha256: "",
+      sizeBytes: 8 * 1024 * 1024,
+    })),
+  },
+  {
+    id: "mink_loras",
+    name: "Mink LoRA Adapter Pack",
+    family: "lora_bundle",
+    approxSizeMb: 24,
+    recommendedRamMb: 64,
+    webCompatible: true,
+    mobileCompatible: true,
+    preferredWebBackend: "webgpu",
+    description: "Domain-specialized GGUF LoRA adapters (python-async, rust, sql, web-api) for Mink & Orca.",
+    artifacts: [
+      {
+        id: "mink-lora-python-async",
+        filename: "mink-lora-python-async.gguf",
+        url: `${GH_BASE}/mink-lora-python-async.gguf`,
+        sha256: "",
+        sizeBytes: 6 * 1024 * 1024,
+      },
+      {
+        id: "mink-lora-rust",
+        filename: "mink-lora-rust.gguf",
+        url: `${GH_BASE}/mink-lora-rust.gguf`,
+        sha256: "",
+        sizeBytes: 6 * 1024 * 1024,
+      },
+    ],
   },
 ];

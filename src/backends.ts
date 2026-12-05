@@ -39,7 +39,12 @@ export interface WllamaLike {
       nPredict?: number;
       useCache?: boolean;
       abortSignal?: AbortSignal;
-      sampling?: { temp?: number; top_p?: number };
+      sampling?: {
+        temp?: number;
+        top_p?: number;
+        penalty_repeat?: number;
+        penalty_last_n?: number;
+      };
       onNewToken?: (token: number, piece: Uint8Array, currentText: string) => void;
     }
   ): Promise<string>;
@@ -114,6 +119,8 @@ export class WasmSimdBackend implements WebInferenceBackend {
         sampling: {
           temp: opts.temperature,
           top_p: opts.topP,
+          penalty_repeat: 1.12,
+          penalty_last_n: 64,
         },
         onNewToken: (_token, piece, currentText) => {
           if (firstToken) {
@@ -268,13 +275,12 @@ export async function detectBrowserCapabilities(): Promise<BrowserCapabilities> 
 
 export function selectBackendKind(
   devicePref: DevicePref,
-  preferred: WebBackendKind,
+  _preferred: WebBackendKind,
   caps: BrowserCapabilities,
   hasWebGpuRunner: boolean
 ): WebBackendKind {
   if (devicePref === "cpu") return "wasm-simd";
-  if (devicePref === "gpu" && caps.webGpu && hasWebGpuRunner) return "webgpu";
-  if (preferred === "webgpu" && caps.webGpu && hasWebGpuRunner) return "webgpu";
+  if (caps.webGpu && hasWebGpuRunner) return "webgpu";
   return "wasm-simd";
 }
 

@@ -10,6 +10,14 @@ import {
 import { DEFAULT_WEB_CATALOG } from "./catalog.js";
 import { appendMemory, extractNaturalTeaching, loadMemories, retrieveMemories } from "./memory.js";
 import {
+  leadSystemPrompt,
+  looksLikeCodeTask,
+  parseLeadRoute,
+  podArtifactFilename,
+  systemPromptForPod,
+} from "./orca_pods.js";
+import { owlFolioSystemPrompt, parseOwlFolio, routeOwlFolio } from "./owl_folios.js";
+import {
   createWebStorage,
   fetchWithProgressAndVerify,
   type WebStorageBackend,
@@ -27,6 +35,71 @@ import type {
   PullResult,
   VerifyHook,
 } from "./types.js";
+
+async function fetchBrowserWebGrounding(query: string): Promise<string | null> {
+  if (typeof fetch !== "function") return null;
+  try {
+    const clean = query
+      .trim()
+      .replace(/^(what is|what are|why is|why does|why|how does|how do|explain|define|describe|tell me about)\s+/i, "")
+      .replace(/[?!.]+$/, "")
+      .trim();
+    if (!clean) return null;
+    const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), 3500) : null;
+    try {
+      const searchUrl = `https://en.wikipedia.org/w/api.php?action=opensearch&search=${encodeURIComponent(clean)}&limit=1&namespace=0&format=json&origin=*`;
+      const sr = await fetch(searchUrl, { signal: ctrl?.signal });
+      if (!sr.ok) return null;
+      const sdata = (await sr.json()) as [string, string[]];
+      const title = sdata[1]?.[0] ?? clean;
+      const sumUrl = `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(title)}`;
+      const rr = await fetch(sumUrl, { signal: ctrl?.signal });
+      if (!rr.ok) return null;
+      const rdata = (await rr.json()) as { extract?: string };
+      const extract = rdata.extract?.trim();
+      return extract ? (extract.length > 420 ? `${extract.slice(0, 420)}...` : extract) : null;
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+  } catch {
+    return null;
+  }
+}
+
+const COMPANION_SYSTEM_PROMPTS: Record<string, string> = {
+  viper:
+    "You are Viper, Nio's tactical terminal striker. Give crisp, exact shell and CLI answers.",
+  skate:
+    "You are Skate, Nio's ambient desk companion. Be concise, natural, and helpful.",
+  manta:
+    "You are Manta, Nio's systems architect. For ordinary questions, answer directly in 1-3 concise sentences and stay under 60 words unless the user asks for detail. Give each idea once; do not repeat or rephrase earlier points. Stop as soon as the question is answered.",
+  beluga:
+    "You are Beluga, Nio's technical companion. Answer the user's actual question directly and accurately. Follow the requested format and length. For complex answers, include one brief <think>...</think> block before the answer.",
+  blue:
+    "You are Blue, Nio's technical companion. Answer the user's actual question directly and accurately in the requested format. Be concise and relevant.",
+  cheetah:
+    "You are Cheetah, Nio's Sovereign Sub-20ms Code Sprinter. Emit concise, high-speed code, terminal commands, and immediate syntax refactors with zero conversational filler.",
+  tiger:
+    "You are Tiger, Nio's Sovereign Vibe Coder and Daily Systems Workhorse. Deliver zero conversational filler, pleasantries, or apologies. Emit complete, production-grade, compilable implementations.",
+  fox:
+    "You are Fox, Nio's Sovereign Articulate Mentor, Rubber Duck, and Interactive Pair Programmer. Be conversational, insightful, engaging, and clear.",
+  rabbit:
+    "You are Rabbit, Nio's Sovereign Deep Thinker, Architectural Reasoner, and Root-Cause Detective. For non-trivial questions, include one brief <think>...</think> block before the answer, then provide your precise diagnosis and implementation.",
+};
+
+function defaultSystemPromptForTier(tierId: string): string {
+  if (tierId.startsWith("mink")) {
+    return "You are Nio Mink (vMicroLM-Growth), created by Nio Labs. Be natural, concise, and accurate.";
+  }
+  if (tierId.startsWith("owl")) {
+    return "You are Nio Owl, an encyclopedic edge companion created by Nio Labs. Give accurate, grounded answers.";
+  }
+  return (
+    COMPANION_SYSTEM_PROMPTS[tierId] ??
+    "You are a helpful, concise, accurate Nio AI assistant."
+  );
+}
 
 export interface NioWebEngineOptions {
   storage?: WebStorageBackend;
@@ -48,6 +121,7 @@ export class NioWebEngine implements NioEngine {
   private readonly hasWebGpuRunner: boolean;
   private activeBackend: WebInferenceBackend | null = null;
   private loadedModel: LoadedModel | null = null;
+  private activeLoadedArtifact: string | null = null;
   private verifyHook: VerifyHook | null = null;
 
   constructor(private readonly options: NioWebEngineOptions = {}) {
@@ -138,12 +212,22 @@ export class NioWebEngine implements NioEngine {
     let loraName: string | undefined;
     let loraFallbackReason: string | undefined;
     if (lora && lora.trim()) {
-      const storedLora = await this.storage.get(lora.trim());
-      if (storedLora) {
-        loraBytes = storedLora;
-        loraName = lora.trim();
-      } else {
-        loraFallbackReason = `LoRA '${lora.trim()}' not found in browser storage; falling back to base model`;
+      const lTrim = lora.trim();
+      const candidates = [
+        lTrim,
+        `${lTrim}.gguf`,
+        `mink-lora-${lTrim}.gguf`,
+      ];
+      for (const cand of candidates) {
+        const storedLora = await this.storage.get(cand);
+        if (storedLora) {
+          loraBytes = storedLora;
+          loraName = cand;
+          break;
+        }
+      }
+      if (!loraBytes) {
+        loraFallbackReason = `LoRA '${lTrim}' not found in browser storage; falling back to base model`;
       }
     }
 
@@ -170,6 +254,7 @@ export class NioWebEngine implements NioEngine {
     });
 
     this.activeBackend = backend;
+    this.activeLoadedArtifact = primary.filename;
     this.loadedModel = {
       tierId: entry.id,
       backend: backend.kind,
@@ -186,6 +271,7 @@ export class NioWebEngine implements NioEngine {
       await this.activeBackend.unload();
       this.activeBackend = null;
     }
+    this.activeLoadedArtifact = null;
     this.loadedModel = null;
   }
 
@@ -229,9 +315,116 @@ export class NioWebEngine implements NioEngine {
       }
     }
 
-    const systemPrompt = this.loadedModel.tierId.startsWith("mink")
-      ? "You are Nio Mink (vMicroLM-Growth), created by Nio Labs. Be natural, concise, and accurate."
-      : "You are a helpful, concise, accurate Nio AI assistant.";
+    let systemPrompt = defaultSystemPromptForTier(this.loadedModel.tierId);
+
+    let webCtx = "";
+    let routedPod: string | undefined;
+    if (this.loadedModel.tierId.startsWith("owl")) {
+      const explicitFolio =
+        parseOwlFolio(opts?.lora ?? "") ?? parseOwlFolio(this.loadedModel.loraName ?? "");
+      const folio = explicitFolio ?? routeOwlFolio(prompt);
+      routedPod = folio;
+      systemPrompt = owlFolioSystemPrompt(folio);
+      if (folio === "folio-encyclopedia") {
+        opts?.onStage?.("Scouting web...");
+        const snippet = await fetchBrowserWebGrounding(prompt);
+        if (snippet) {
+          webCtx = `[Live Web Search Results]\n- ${snippet}\n\n`;
+        }
+      }
+    }
+    if (this.loadedModel.tierId.startsWith("orca-")) {
+      const caps = await detectBrowserCapabilities();
+      const cores = typeof navigator !== "undefined" ? navigator.hardwareConcurrency || 4 : 4;
+      const threads =
+        caps.crossOriginIsolated && caps.sharedArrayBuffer ? Math.min(cores, 8) : 1;
+
+      const trimmedLower = prompt.trim().toLowerCase();
+      const isWhQuestion = /^(what|why|how|when|where|who)\b/.test(trimmedLower);
+      if (!looksLikeCodeTask(prompt) && (isWhQuestion || prompt.trim().endsWith("?"))) {
+        opts?.onStage?.("Scouting web...");
+        const snippet = await fetchBrowserWebGrounding(prompt);
+        if (snippet) {
+          webCtx = `[Live Web Search Results]\n- ${snippet}\n\n`;
+        }
+      }
+
+      if (this.activeLoadedArtifact !== this.loadedModel.primaryArtifact) {
+        const leadBytes = await this.storage.get(this.loadedModel.primaryArtifact);
+        if (leadBytes) {
+          opts?.onStage?.("Loading Orca Lead router...");
+          await this.activeBackend.load({
+            modelId: this.loadedModel.tierId,
+            modelBytes: leadBytes,
+            threads,
+          });
+          this.activeLoadedArtifact = this.loadedModel.primaryArtifact;
+        }
+      }
+
+      opts?.onStage?.("Routing Orca Pod...");
+      const routePrompt = `<|im_start|>system\n${leadSystemPrompt()}<|im_end|>\n<|im_start|>user\n${prompt}<|im_end|>\n<|im_start|>assistant\n`;
+      let rawRoute = "";
+      try {
+        await this.activeBackend.generateStream(
+          routePrompt,
+          { maxTokens: 16, temperature: 0.0, topP: 0.9, signal: opts?.signal },
+          (t) => {
+            rawRoute += t;
+          }
+        );
+      } catch {
+        // Fallback to pod-0 if routing fails
+      }
+      let pod = parseLeadRoute(rawRoute);
+      if (pod === "pod-0" && !looksLikeCodeTask(prompt)) {
+        pod = "pod-5";
+      }
+      routedPod = pod;
+      const isCasualChat =
+        pod === "pod-5" &&
+        !looksLikeCodeTask(prompt) &&
+        !isWhQuestion &&
+        !prompt.trim().endsWith("?") &&
+        prompt.trim().split(/\s+/).length <= 3;
+      systemPrompt = isCasualChat
+        ? "You are a friendly, helpful AI assistant. Reply in one short, natural sentence."
+        : systemPromptForPod(pod);
+
+      let podFile = podArtifactFilename(this.loadedModel.tierId, pod);
+      let podBytes = await this.storage.get(podFile);
+      if (!podBytes) {
+        const tierDef = this.catalogDefs.find((c) => c.id === this.loadedModel?.tierId);
+        const baseUrl = tierDef?.artifacts[0]?.url;
+        if (baseUrl) {
+          try {
+            opts?.onStage?.(`Pulling Orca ${pod}...`);
+            const fetched = await fetchWithProgressAndVerify(
+              `${this.loadedModel.tierId}-${pod}`,
+              baseUrl.replace(/[^/]+$/, podFile),
+              ""
+            );
+            await this.storage.put(podFile, fetched);
+            podBytes = fetched;
+          } catch {
+            // Fall back to secondary pod-0 if available
+          }
+        }
+      }
+      if (!podBytes && this.loadedModel.secondaryArtifact) {
+        podFile = this.loadedModel.secondaryArtifact;
+        podBytes = await this.storage.get(podFile);
+      }
+      if (podBytes && podFile !== this.activeLoadedArtifact) {
+        opts?.onStage?.(`Switching to Orca ${pod}...`);
+        await this.activeBackend.load({
+          modelId: `${this.loadedModel.tierId}:${pod}`,
+          modelBytes: podBytes,
+          threads,
+        });
+        this.activeLoadedArtifact = podFile;
+      }
+    }
 
     const recentHistory = (opts?.history ?? []).slice(-3);
     const historyChatml = recentHistory
@@ -243,7 +436,7 @@ export class NioWebEngine implements NioEngine {
       })
       .join("");
 
-    const formatted = `<|im_start|>system\n${systemPrompt}<|im_end|>\n${historyChatml}<|im_start|>user\n${memBlock}${prompt}<|im_end|>\n<|im_start|>assistant\n`;
+    const formatted = `<|im_start|>system\n${systemPrompt}<|im_end|>\n${historyChatml}<|im_start|>user\n${memBlock}${webCtx}${prompt}<|im_end|>\n<|im_start|>assistant\n`;
 
     let text = await this.activeBackend.generateStream(
       formatted,
@@ -284,6 +477,7 @@ export class NioWebEngine implements NioEngine {
     return {
       tierId: this.loadedModel.tierId,
       backend: this.loadedModel.backend,
+      routedPod,
       usedLora: this.loadedModel.loraName,
       loraFellBackToBase: Boolean(this.loadedModel.loraFallbackReason),
       healed,
