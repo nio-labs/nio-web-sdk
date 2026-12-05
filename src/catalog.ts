@@ -2,14 +2,14 @@ import { ORCA_PODS } from "./orca_pods.js";
 import { OWL_FOLIOS } from "./owl_folios.js";
 import type { ArtifactSpec, CatalogEntry } from "./types.js";
 
-const GH_RELEASES = "https://github.com/nio-labs/nio-xs-models/releases/download";
+const HF_BASE = "https://huggingface.co/monynith/nio-xs-models/resolve/main";
 
 function makeOrcaFleet(
-  leadTag: string,
+  _leadTag: string,
   leadId: string,
   leadFilename: string,
   leadMb: number,
-  podTag: string,
+  _podTag: string,
   podPrefix: string,
   podSizeLabel: string,
   podMb: number
@@ -18,7 +18,7 @@ function makeOrcaFleet(
     {
       id: leadId,
       filename: leadFilename,
-      url: `${GH_RELEASES}/${leadTag}/${leadFilename}`,
+      url: `${HF_BASE}/${leadFilename}`,
       sha256: "",
       sizeBytes: leadMb * 1024 * 1024,
     },
@@ -28,7 +28,7 @@ function makeOrcaFleet(
     list.push({
       id: `${podPrefix}-${pod}-${podSizeLabel}`,
       filename,
-      url: `${GH_RELEASES}/${podTag}/${filename}`,
+      url: `${HF_BASE}/${filename}`,
       sha256: "",
       sizeBytes: podMb * 1024 * 1024,
     });
@@ -182,7 +182,7 @@ export const DEFAULT_WEB_CATALOG: Omit<CatalogEntry, "installed">[] = [
       {
         id: "mink-xs-scout-135m",
         filename: "mink-xs-scout-135m-q4_k_m.gguf",
-        url: `${GH_RELEASES}/v0.7.0/mink-xs-scout-135m-q4_k_m.gguf`,
+        url: `${HF_BASE}/mink-xs-scout-135m-q4_k_m.gguf`,
         sha256: "",
         sizeBytes: 85 * 1024 * 1024,
       },
@@ -202,7 +202,7 @@ export const DEFAULT_WEB_CATALOG: Omit<CatalogEntry, "installed">[] = [
       {
         id: "mink-s-reflex-0.5b",
         filename: "mink-s-reflex-0.5b-iq3_xxs.gguf",
-        url: `${GH_RELEASES}/v0.7.0/mink-s-reflex-0.5b-iq3_xxs.gguf`,
+        url: `${HF_BASE}/mink-s-reflex-0.5b-iq3_xxs.gguf`,
         sha256: "",
         sizeBytes: 280 * 1024 * 1024,
       },
@@ -223,14 +223,14 @@ export const DEFAULT_WEB_CATALOG: Omit<CatalogEntry, "installed">[] = [
       {
         id: "mink-scout-0.5b",
         filename: "mink-scout-0.5b-q4_k_m.gguf",
-        url: `${GH_RELEASES}/v0.7.0/mink-scout-0.5b-q4_k_m.gguf`,
+        url: `${HF_BASE}/mink-scout-0.5b-q4_k_m.gguf`,
         sha256: "",
         sizeBytes: 380 * 1024 * 1024,
       },
       {
         id: "mink-builder-1.5b",
         filename: "mink-builder-1.5b-q4_k_m.gguf",
-        url: `${GH_RELEASES}/v0.7.0/mink-builder-1.5b-q4_k_m.gguf`,
+        url: `${HF_BASE}/mink-builder-1.5b-q4_k_m.gguf`,
         sha256: "",
         sizeBytes: 940 * 1024 * 1024,
       },
@@ -250,7 +250,7 @@ export const DEFAULT_WEB_CATALOG: Omit<CatalogEntry, "installed">[] = [
       {
         id: "mink-pro-3b",
         filename: "mink-pro-3b-q4_k_m.gguf",
-        url: `${GH_RELEASES}/v0.7.0/mink-pro-3b-q4_k_m.gguf`,
+        url: `${HF_BASE}/mink-pro-3b-q4_k_m.gguf`,
         sha256: "",
         sizeBytes: 1950 * 1024 * 1024,
       },
@@ -270,14 +270,14 @@ export const DEFAULT_WEB_CATALOG: Omit<CatalogEntry, "installed">[] = [
       {
         id: "owl-xs-135m",
         filename: "owl-xs-135m-q4_k_m.gguf",
-        url: `${GH_RELEASES}/v0.8.0/owl-xs-135m-q4_k_m.gguf`,
+        url: `${HF_BASE}/owl-xs-135m-q4_k_m.gguf`,
         sha256: "",
         sizeBytes: 85 * 1024 * 1024,
       },
       ...OWL_FOLIOS.map((folio) => ({
         id: `owl-xs-135m.${folio}`,
         filename: `owl-xs-135m.${folio}.tar.gz`,
-        url: `${GH_RELEASES}/v0.8.0/owl-xs-135m.${folio}.tar.gz`,
+        url: `${HF_BASE}/owl-xs-135m.${folio}.tar.gz`,
         sha256: "",
         sizeBytes: 6 * 1024 * 1024,
       })),
@@ -297,14 +297,14 @@ export const DEFAULT_WEB_CATALOG: Omit<CatalogEntry, "installed">[] = [
       {
         id: "owl-0.5b",
         filename: "owl-0.5b-q4_k_m.gguf",
-        url: `${GH_RELEASES}/v0.9.3/owl-0.5b-q4_k_m.gguf`,
+        url: `${HF_BASE}/owl-0.5b-q4_k_m.gguf`,
         sha256: "",
         sizeBytes: 350 * 1024 * 1024,
       },
       ...OWL_FOLIOS.map((folio) => ({
         id: `owl-0.5b.${folio}`,
         filename: `owl-0.5b.${folio}.tar.gz`,
-        url: `${GH_RELEASES}/v0.8.0/owl-0.5b.${folio}.tar.gz`,
+        url: `${HF_BASE}/owl-0.5b.${folio}.tar.gz`,
         sha256: "",
         sizeBytes: 8 * 1024 * 1024,
       })),
@@ -324,7 +324,7 @@ export const DEFAULT_WEB_CATALOG: Omit<CatalogEntry, "installed">[] = [
       {
         id: "cheetah",
         filename: "cheetah.1.5b-q4km.gguf",
-        url: "https://github.com/nio-labs/nio-xs-models/releases/download/v0.4.0/cheetah.1.5b-q4km.gguf",
+        url: `${HF_BASE}/cheetah.1.5b-q4km.gguf`,
         sha256: "cc324af070c2ecbfd324a30884d2f951a7ff756aba85cb811a6ec436933bb046",
         sizeBytes: 1_117_320_768,
       },
@@ -344,7 +344,7 @@ export const DEFAULT_WEB_CATALOG: Omit<CatalogEntry, "installed">[] = [
       {
         id: "tiger",
         filename: "tiger.3b-q4km.gguf",
-        url: "https://github.com/nio-labs/nio-xs-models/releases/download/v0.4.1/tiger.3b-q4km.gguf",
+        url: `${HF_BASE}/tiger.3b-q4km.gguf`,
         sha256: "724fb256bec1ff062b2f65e4569e871ad2e95ab2a3989723d1769c54294730b7",
         sizeBytes: 2_104_932_800,
       },
@@ -364,7 +364,7 @@ export const DEFAULT_WEB_CATALOG: Omit<CatalogEntry, "installed">[] = [
       {
         id: "fox",
         filename: "fox.3b-q4km.gguf",
-        url: "https://github.com/nio-labs/nio-xs-models/releases/download/v0.4.1/tiger.3b-q4km.gguf",
+        url: `${HF_BASE}/tiger.3b-q4km.gguf`,
         sha256: "724fb256bec1ff062b2f65e4569e871ad2e95ab2a3989723d1769c54294730b7",
         sizeBytes: 2_104_932_800,
       },
@@ -384,7 +384,7 @@ export const DEFAULT_WEB_CATALOG: Omit<CatalogEntry, "installed">[] = [
       {
         id: "rabbit",
         filename: "rabbit.3b-q4km.gguf",
-        url: "https://github.com/nio-labs/nio-xs-models/releases/download/v0.4.1/tiger.3b-q4km.gguf",
+        url: `${HF_BASE}/tiger.3b-q4km.gguf`,
         sha256: "724fb256bec1ff062b2f65e4569e871ad2e95ab2a3989723d1769c54294730b7",
         sizeBytes: 2_104_932_800,
       },
@@ -404,7 +404,7 @@ export const DEFAULT_WEB_CATALOG: Omit<CatalogEntry, "installed">[] = [
       {
         id: "beluga",
         filename: "beluga.vmicrolm-vector.gguf",
-        url: "https://github.com/nio-labs/nio-xs-models/releases/download/v0.3.0/beluga.vmicrolm-vector.gguf",
+        url: `${HF_BASE}/beluga.vmicrolm-vector.gguf`,
         sha256: "d2d4642d36b907c8658301208e8cd4ab3c6d72051a37a780ebc35a56ff83d5ba",
         sizeBytes: 639_362_560,
       },
@@ -424,7 +424,7 @@ export const DEFAULT_WEB_CATALOG: Omit<CatalogEntry, "installed">[] = [
       {
         id: "blue",
         filename: "blue.vmicrolm-reflex.gguf",
-        url: "https://github.com/nio-labs/nio-xs-models/releases/download/v0.3.1/blue.vmicrolm-reflex.gguf",
+        url: `${HF_BASE}/blue.vmicrolm-reflex.gguf`,
         sha256: "6b673f5a2ed71eced7b6cc947beccf3cf3f669eb25d6e6233c48e47e11e9bb32",
         sizeBytes: 1_499_437_216,
       },
@@ -444,7 +444,7 @@ export const DEFAULT_WEB_CATALOG: Omit<CatalogEntry, "installed">[] = [
     artifacts: OWL_FOLIOS.map((folio) => ({
       id: `owl-0.5b.${folio}`,
       filename: `owl-0.5b.${folio}.tar.gz`,
-      url: `https://github.com/nio-labs/nio-xs-models/releases/download/v0.8.0/owl-0.5b.${folio}.tar.gz`,
+      url: `${HF_BASE}/owl-0.5b.${folio}.tar.gz`,
       sha256: "",
       sizeBytes: 8 * 1024 * 1024,
     })),
@@ -463,14 +463,14 @@ export const DEFAULT_WEB_CATALOG: Omit<CatalogEntry, "installed">[] = [
       {
         id: "mink-lora-python-async",
         filename: "mink-lora-python-async.gguf",
-        url: `${GH_RELEASES}/v0.6.3/mink-lora-python-async.gguf`,
+        url: `${HF_BASE}/mink-lora-python-async.gguf`,
         sha256: "",
         sizeBytes: 6 * 1024 * 1024,
       },
       {
         id: "mink-lora-rust",
         filename: "mink-lora-rust.gguf",
-        url: `${GH_RELEASES}/v0.6.3/mink-lora-rust.gguf`,
+        url: `${HF_BASE}/mink-lora-rust.gguf`,
         sha256: "",
         sizeBytes: 6 * 1024 * 1024,
       },
