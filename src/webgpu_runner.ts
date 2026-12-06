@@ -321,6 +321,9 @@ export class NioWebGpuRunner implements WebGpuRunner {
   private embMeta: GgufTensorMeta | null = null;
 
   private allBuffers: GpuBufferLike[] = [];
+  private loraBuffers: GpuBufferLike[] = [];
+  private loadedBaseKey: string | null = null;
+  private loadedBaseBytesLen = 0;
   private xBuf!: GpuBufferLike;
   private xbBuf!: GpuBufferLike;
   private xb2Buf!: GpuBufferLike;
@@ -405,7 +408,12 @@ export class NioWebGpuRunner implements WebGpuRunner {
     return this.info;
   }
 
-  private createBuf(size: number, usage: number, initial?: Uint8Array): GpuBufferLike {
+  private createBufInternal(
+    size: number,
+    usage: number,
+    pool: GpuBufferLike[],
+    initial?: Uint8Array
+  ): GpuBufferLike {
     const dev = this.device!;
     const aligned = Math.max(4, (size + 3) & ~3);
     const buf = dev.createBuffer({ size: aligned, usage });
@@ -418,8 +426,16 @@ export class NioWebGpuRunner implements WebGpuRunner {
         dev.queue.writeBuffer(buf, 0, padded);
       }
     }
-    this.allBuffers.push(buf);
+    pool.push(buf);
     return buf;
+  }
+
+  private createBuf(size: number, usage: number, initial?: Uint8Array): GpuBufferLike {
+    return this.createBufInternal(size, usage, this.allBuffers, initial);
+  }
+
+  private createLoraBuf(size: number, usage: number, initial?: Uint8Array): GpuBufferLike {
+    return this.createBufInternal(size, usage, this.loraBuffers, initial);
   }
 
   private makeUniformU32(values: number[]): GpuBufferLike {
@@ -473,7 +489,15 @@ export class NioWebGpuRunner implements WebGpuRunner {
     return { pipeline, bg, wgCount };
   }
 
+  private releaseLoraBuffers(): void {
+    for (const b of this.loraBuffers) {
+      b.destroy();
+    }
+    this.loraBuffers = [];
+  }
+
   private releaseModelBuffers(): void {
+    this.releaseLoraBuffers();
     for (const b of this.allBuffers) {
       b.destroy();
     }
@@ -484,6 +508,8 @@ export class NioWebGpuRunner implements WebGpuRunner {
     this.config = null;
     this.tokenizer = null;
     this.info = null;
+    this.loadedBaseKey = null;
+    this.loadedBaseBytesLen = 0;
   }
 
   private bindBatchMatmul(
@@ -529,7 +555,135 @@ export class NioWebGpuRunner implements WebGpuRunner {
     };
   }
 
-  async load(_modelId: string, modelBytes: Uint8Array, loraBytes?: Uint8Array): Promise<void> {
+  private bindLayerLoras(layerIdx: number, loraAdapter: ParsedLoraAdapter | null): void {
+    const layer = this.layers[layerIdx]!;
+    const p = `blk.${layerIdx}`;
+
+    const makeLoraBg = (
+      tensorName: string,
+      inBuf: GpuBufferLike,
+      outBuf: GpuBufferLike
+    ): LoraBinding | undefined => {
+      const pair = loraAdapter?.pairs.get(tensorName);
+      if (!pair) return undefined;
+      const uData = new ArrayBuffer(16);
+      const uv = new DataView(uData);
+      uv.setUint32(0, pair.inDim, true);
+      uv.setUint32(4, pair.outDim, true);
+      uv.setUint32(8, pair.rank, true);
+      uv.setFloat32(12, pair.scale, true);
+      const uBuf = this.createLoraBuf(16, GPU_USAGE_UNIFORM | GPU_USAGE_COPY_DST, new Uint8Array(uData));
+      const aBuf = this.createLoraBuf(
+        pair.aF32.byteLength,
+        GPU_USAGE_STORAGE | GPU_USAGE_COPY_DST,
+        new Uint8Array(pair.aF32.buffer, pair.aF32.byteOffset, pair.aF32.byteLength)
+      );
+      const bBuf = this.createLoraBuf(
+        pair.bF32.byteLength,
+        GPU_USAGE_STORAGE | GPU_USAGE_COPY_DST,
+        new Uint8Array(pair.bF32.buffer, pair.bF32.byteOffset, pair.bF32.byteLength)
+      );
+      const bg = this.device!.createBindGroup({
+        layout: this.pLora.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: uBuf } },
+          { binding: 1, resource: { buffer: aBuf } },
+          { binding: 2, resource: { buffer: bBuf } },
+          { binding: 3, resource: { buffer: inBuf } },
+          { binding: 4, resource: { buffer: outBuf } },
+        ],
+      });
+      return { bg, wgCount: Math.ceil(pair.outDim / 64) };
+    };
+
+    const makeBatchLoraBg = (
+      tensorName: string,
+      inBuf: GpuBufferLike,
+      outBuf: GpuBufferLike
+    ): BatchLoraBinding | undefined => {
+      const pair = loraAdapter?.pairs.get(tensorName);
+      if (!pair) return undefined;
+      const uData = new ArrayBuffer(32);
+      const uv = new DataView(uData);
+      uv.setUint32(0, pair.inDim, true);
+      uv.setUint32(4, pair.outDim, true);
+      uv.setUint32(8, pair.rank, true);
+      uv.setFloat32(12, pair.scale, true);
+      uv.setUint32(16, 1, true);
+      const uBuf = this.createLoraBuf(32, GPU_USAGE_UNIFORM | GPU_USAGE_COPY_DST, new Uint8Array(uData));
+      const aBuf = this.createLoraBuf(
+        pair.aF32.byteLength,
+        GPU_USAGE_STORAGE | GPU_USAGE_COPY_DST,
+        new Uint8Array(pair.aF32.buffer, pair.aF32.byteOffset, pair.aF32.byteLength)
+      );
+      const bBuf = this.createLoraBuf(
+        pair.bF32.byteLength,
+        GPU_USAGE_STORAGE | GPU_USAGE_COPY_DST,
+        new Uint8Array(pair.bF32.buffer, pair.bF32.byteOffset, pair.bF32.byteLength)
+      );
+      const bg = this.device!.createBindGroup({
+        layout: this.pLoraBatch.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: uBuf } },
+          { binding: 1, resource: { buffer: aBuf } },
+          { binding: 2, resource: { buffer: bBuf } },
+          { binding: 3, resource: { buffer: inBuf } },
+          { binding: 4, resource: { buffer: outBuf } },
+        ],
+      });
+      return {
+        bg,
+        uBuf,
+        inDim: pair.inDim,
+        outDim: pair.outDim,
+        rank: pair.rank,
+        scale: pair.scale,
+        wgCount: Math.ceil(pair.outDim / 64),
+      };
+    };
+
+    layer.qLora = makeLoraBg(`${p}.attn_q.weight`, this.xbBuf, this.qBuf);
+    layer.kLora = makeLoraBg(`${p}.attn_k.weight`, this.xbBuf, this.kBuf);
+    layer.vLora = makeLoraBg(`${p}.attn_v.weight`, this.xbBuf, this.vBuf);
+    layer.oLora = makeLoraBg(`${p}.attn_output.weight`, this.xb2Buf, this.xbBuf);
+    layer.gateLora = makeLoraBg(`${p}.ffn_gate.weight`, this.xbBuf, this.hbBuf);
+    layer.upLora = makeLoraBg(`${p}.ffn_up.weight`, this.xbBuf, this.hb2Buf);
+    layer.downLora = makeLoraBg(`${p}.ffn_down.weight`, this.hbBuf, this.xbBuf);
+
+    layer.qBatchLora = makeBatchLoraBg(`${p}.attn_q.weight`, this.xbBatchBuf, this.qBatchBuf);
+    layer.kBatchLora = makeBatchLoraBg(`${p}.attn_k.weight`, this.xbBatchBuf, this.kBatchBuf);
+    layer.vBatchLora = makeBatchLoraBg(`${p}.attn_v.weight`, this.xbBatchBuf, this.vBatchBuf);
+    layer.oBatchLora = makeBatchLoraBg(`${p}.attn_output.weight`, this.xb2BatchBuf, this.xbBatchBuf);
+    layer.gateBatchLora = makeBatchLoraBg(`${p}.ffn_gate.weight`, this.xbBatchBuf, this.hbBatchBuf);
+    layer.upBatchLora = makeBatchLoraBg(`${p}.ffn_up.weight`, this.xbBatchBuf, this.hb2BatchBuf);
+    layer.downBatchLora = makeBatchLoraBg(`${p}.ffn_down.weight`, this.hbBatchBuf, this.xbBatchBuf);
+  }
+
+  async load(modelId: string, modelBytes: Uint8Array, loraBytes?: Uint8Array): Promise<void> {
+    let loraAdapter: ParsedLoraAdapter | null = null;
+    if (loraBytes && loraBytes.byteLength > 0) {
+      try {
+        loraAdapter = await parseAnyLora(loraBytes);
+      } catch {
+        loraAdapter = null;
+      }
+    }
+
+    const baseKey = modelId.split(":")[0]!;
+    if (
+      this.device &&
+      this.layers.length > 0 &&
+      this.loadedBaseKey === baseKey &&
+      this.loadedBaseBytesLen === modelBytes.byteLength
+    ) {
+      this.releaseLoraBuffers();
+      for (let l = 0; l < this.layers.length; l++) {
+        this.bindLayerLoras(l, loraAdapter);
+      }
+      this.recentTokens = [];
+      return;
+    }
+
     this.releaseModelBuffers();
     if (typeof navigator === "undefined" || !("gpu" in navigator)) {
       throw new Error("WebGPU is not supported in this browser");
@@ -600,15 +754,6 @@ export class NioWebGpuRunner implements WebGpuRunner {
       this.pAttBatch = this.makePipeline(SHADER_GQA_ATTENTION_BATCH);
       this.pLoraBatch = this.makePipeline(SHADER_LORA_DELTA_BATCH);
       this.pipelinesReady = true;
-    }
-
-    let loraAdapter: ParsedLoraAdapter | null = null;
-    if (loraBytes && loraBytes.byteLength > 0) {
-      try {
-        loraAdapter = await parseAnyLora(loraBytes);
-      } catch {
-        loraAdapter = null;
-      }
     }
 
     // Upload tensors (skip uploading token_embd unless tied as output.weight)
@@ -781,89 +926,6 @@ export class NioWebGpuRunner implements WebGpuRunner {
         ],
       });
 
-      const makeLoraBg = (
-        tensorName: string,
-        inBuf: GpuBufferLike,
-        outBuf: GpuBufferLike
-      ): LoraBinding | undefined => {
-        const pair = loraAdapter?.pairs.get(tensorName);
-        if (!pair) return undefined;
-        const uData = new ArrayBuffer(16);
-        const uv = new DataView(uData);
-        uv.setUint32(0, pair.inDim, true);
-        uv.setUint32(4, pair.outDim, true);
-        uv.setUint32(8, pair.rank, true);
-        uv.setFloat32(12, pair.scale, true);
-        const uBuf = this.createBuf(16, GPU_USAGE_UNIFORM | GPU_USAGE_COPY_DST, new Uint8Array(uData));
-        const aBuf = this.createBuf(
-          pair.aF32.byteLength,
-          GPU_USAGE_STORAGE | GPU_USAGE_COPY_DST,
-          new Uint8Array(pair.aF32.buffer, pair.aF32.byteOffset, pair.aF32.byteLength)
-        );
-        const bBuf = this.createBuf(
-          pair.bF32.byteLength,
-          GPU_USAGE_STORAGE | GPU_USAGE_COPY_DST,
-          new Uint8Array(pair.bF32.buffer, pair.bF32.byteOffset, pair.bF32.byteLength)
-        );
-        const bg = this.device!.createBindGroup({
-          layout: this.pLora.getBindGroupLayout(0),
-          entries: [
-            { binding: 0, resource: { buffer: uBuf } },
-            { binding: 1, resource: { buffer: aBuf } },
-            { binding: 2, resource: { buffer: bBuf } },
-            { binding: 3, resource: { buffer: inBuf } },
-            { binding: 4, resource: { buffer: outBuf } },
-          ],
-        });
-        return { bg, wgCount: Math.ceil(pair.outDim / 64) };
-      };
-
-      const makeBatchLoraBg = (
-        tensorName: string,
-        inBuf: GpuBufferLike,
-        outBuf: GpuBufferLike
-      ): BatchLoraBinding | undefined => {
-        const pair = loraAdapter?.pairs.get(tensorName);
-        if (!pair) return undefined;
-        const uData = new ArrayBuffer(32);
-        const uv = new DataView(uData);
-        uv.setUint32(0, pair.inDim, true);
-        uv.setUint32(4, pair.outDim, true);
-        uv.setUint32(8, pair.rank, true);
-        uv.setFloat32(12, pair.scale, true);
-        uv.setUint32(16, 1, true);
-        const uBuf = this.createBuf(32, GPU_USAGE_UNIFORM | GPU_USAGE_COPY_DST, new Uint8Array(uData));
-        const aBuf = this.createBuf(
-          pair.aF32.byteLength,
-          GPU_USAGE_STORAGE | GPU_USAGE_COPY_DST,
-          new Uint8Array(pair.aF32.buffer, pair.aF32.byteOffset, pair.aF32.byteLength)
-        );
-        const bBuf = this.createBuf(
-          pair.bF32.byteLength,
-          GPU_USAGE_STORAGE | GPU_USAGE_COPY_DST,
-          new Uint8Array(pair.bF32.buffer, pair.bF32.byteOffset, pair.bF32.byteLength)
-        );
-        const bg = this.device!.createBindGroup({
-          layout: this.pLoraBatch.getBindGroupLayout(0),
-          entries: [
-            { binding: 0, resource: { buffer: uBuf } },
-            { binding: 1, resource: { buffer: aBuf } },
-            { binding: 2, resource: { buffer: bBuf } },
-            { binding: 3, resource: { buffer: inBuf } },
-            { binding: 4, resource: { buffer: outBuf } },
-          ],
-        });
-        return {
-          bg,
-          uBuf,
-          inDim: pair.inDim,
-          outDim: pair.outDim,
-          rank: pair.rank,
-          scale: pair.scale,
-          wgCount: Math.ceil(pair.outDim / 64),
-        };
-      };
-
       const makeBatchBiasBg = (name: string, target: GpuBufferLike, uBuf: GpuBufferLike) => {
         const t = uploaded.get(name);
         if (!t) return undefined;
@@ -930,46 +992,36 @@ export class NioWebGpuRunner implements WebGpuRunner {
         qMatvec: this.bindMatvec(req(`${p}.attn_q.weight`), this.xbBuf, this.qBuf),
         kMatvec: this.bindMatvec(req(`${p}.attn_k.weight`), this.xbBuf, this.kBuf),
         vMatvec: this.bindMatvec(req(`${p}.attn_v.weight`), this.xbBuf, this.vBuf),
-        qLora: makeLoraBg(`${p}.attn_q.weight`, this.xbBuf, this.qBuf),
-        kLora: makeLoraBg(`${p}.attn_k.weight`, this.xbBuf, this.kBuf),
-        vLora: makeLoraBg(`${p}.attn_v.weight`, this.xbBuf, this.vBuf),
         qBiasBg: makeBiasBg(`${p}.attn_q.bias`, this.qBuf, qBiasUniformBuf),
         kBiasBg: makeBiasBg(`${p}.attn_k.bias`, this.kBuf, kvBiasUniformBuf),
         vBiasBg: makeBiasBg(`${p}.attn_v.bias`, this.vBuf, kvBiasUniformBuf),
         ropeBg,
         attBg,
         oMatvec: this.bindMatvec(req(`${p}.attn_output.weight`), this.xb2Buf, this.xbBuf),
-        oLora: makeLoraBg(`${p}.attn_output.weight`, this.xb2Buf, this.xbBuf),
         ffnNormBg,
         gateMatvec: this.bindMatvec(req(`${p}.ffn_gate.weight`), this.xbBuf, this.hbBuf),
         upMatvec: this.bindMatvec(req(`${p}.ffn_up.weight`), this.xbBuf, this.hb2Buf),
         downMatvec: this.bindMatvec(req(`${p}.ffn_down.weight`), this.hbBuf, this.xbBuf),
-        gateLora: makeLoraBg(`${p}.ffn_gate.weight`, this.xbBuf, this.hbBuf),
-        upLora: makeLoraBg(`${p}.ffn_up.weight`, this.xbBuf, this.hb2Buf),
-        downLora: makeLoraBg(`${p}.ffn_down.weight`, this.hbBuf, this.xbBuf),
         batchAttnNormBg,
         qBatch,
         kBatch,
         vBatch,
-        qBatchLora: makeBatchLoraBg(`${p}.attn_q.weight`, this.xbBatchBuf, this.qBatchBuf),
-        kBatchLora: makeBatchLoraBg(`${p}.attn_k.weight`, this.xbBatchBuf, this.kBatchBuf),
-        vBatchLora: makeBatchLoraBg(`${p}.attn_v.weight`, this.xbBatchBuf, this.vBatchBuf),
         qBatchBiasBg: makeBatchBiasBg(`${p}.attn_q.bias`, this.qBatchBuf, this.qBiasBatchUniformBuf),
         kBatchBiasBg: makeBatchBiasBg(`${p}.attn_k.bias`, this.kBatchBuf, this.kvBiasBatchUniformBuf),
         vBatchBiasBg: makeBatchBiasBg(`${p}.attn_v.bias`, this.vBatchBuf, this.kvBiasBatchUniformBuf),
         batchRopeBg,
         batchAttBg,
         oBatch,
-        oBatchLora: makeBatchLoraBg(`${p}.attn_output.weight`, this.xb2BatchBuf, this.xbBatchBuf),
         batchFfnNormBg,
         gateBatch,
         upBatch,
         downBatch,
-        gateBatchLora: makeBatchLoraBg(`${p}.ffn_gate.weight`, this.xbBatchBuf, this.hbBatchBuf),
-        upBatchLora: makeBatchLoraBg(`${p}.ffn_up.weight`, this.xbBatchBuf, this.hb2BatchBuf),
-        downBatchLora: makeBatchLoraBg(`${p}.ffn_down.weight`, this.hbBatchBuf, this.xbBatchBuf),
       });
+      this.bindLayerLoras(l, loraAdapter);
     }
+
+    this.loadedBaseKey = baseKey;
+    this.loadedBaseBytesLen = modelBytes.byteLength;
 
     this.canBatchPrefill = this.layers.every(
       (lb) =>
