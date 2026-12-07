@@ -129,4 +129,4 @@ npm publish --access public
 
 ## License
 
-`BSL-1.1` — see [LICENSE](./LICENSE).
+`MIT` — see [LICENSE](./LICENSE).
