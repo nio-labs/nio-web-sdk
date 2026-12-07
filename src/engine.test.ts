@@ -193,3 +193,46 @@ test("parseAnyLora handles multi-MB .tar.gz without DecompressionStream deadlock
   assert.equal(parsed.alpha, 16);
   assert.ok(parsed.pairs.get("blk.0.attn_q.weight"));
 });
+
+test("WasmSimdOptions forwards nCtx/nBatch, reports LoRA fallback on WASM, and honors AbortSignal", async () => {
+  const storage = new MemoryStorage();
+  await storage.put("mink-xs-180m-q4_k_m.gguf", new Uint8Array([1, 2, 3, 4]));
+  await storage.put("mink-lora-rust.gguf", new Uint8Array([5, 6, 7, 8]));
+
+  let capturedConfig: Record<string, unknown> | undefined;
+  let completionCalls = 0;
+  const mockWllama: WllamaLike = {
+    async loadModel(_blobs, config) {
+      capturedConfig = config;
+    },
+    async createCompletion() {
+      completionCalls += 1;
+      return "should not run";
+    },
+    async exit() {},
+  };
+
+  const engine = new NioWebEngine({
+    storage,
+    wasmOptions: {
+      nCtx: 4096,
+      nBatch: 256,
+      wllamaFactory: () => mockWllama,
+    },
+  });
+
+  await engine.init("browser-models", "cpu");
+  const loaded = await engine.load("mink-xs", "rust");
+  assert.equal(capturedConfig?.n_ctx, 4096);
+  assert.equal(capturedConfig?.n_batch, 256);
+  assert.equal(loaded.loraName, undefined);
+  assert.ok(loaded.loraFallbackReason?.includes("WASM SIMD"));
+
+  const ac = new AbortController();
+  ac.abort();
+  await assert.rejects(
+    () => engine.generateStream("hello", { signal: ac.signal, useWeb: false }, () => {}),
+    (err: unknown) => err instanceof Error && err.name === "AbortError"
+  );
+  assert.equal(completionCalls, 0);
+});

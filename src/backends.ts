@@ -56,6 +56,8 @@ export type WllamaFactory = (paths: Record<string, string>) => Promise<WllamaLik
 export interface WasmSimdOptions {
   wasmPaths?: Record<string, string>;
   wllamaFactory?: WllamaFactory;
+  nCtx?: number;
+  nBatch?: number;
 }
 
 /**
@@ -86,8 +88,8 @@ export class WasmSimdBackend implements WebInferenceBackend {
     });
     await wllama.loadModel([blob], {
       n_threads: params.threads,
-      n_ctx: 1024,
-      n_batch: 512,
+      n_ctx: this.options.nCtx ?? 2048,
+      n_batch: this.options.nBatch ?? 512,
     });
     this.instance = wllama;
   }
@@ -220,7 +222,10 @@ export class WebGpuBackend implements WebInferenceBackend {
 
   async generateStream(
     prompt: string,
-    opts: Required<Pick<GenerateOpts, "maxTokens" | "temperature" | "topP">>,
+    opts: Required<Pick<GenerateOpts, "maxTokens" | "temperature" | "topP">> & {
+      signal?: AbortSignal;
+      onStage?: (stage: string) => void;
+    },
     onToken: (token: string) => void
   ): Promise<string> {
     if (!this.runner) {

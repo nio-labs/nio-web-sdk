@@ -240,6 +240,13 @@ export class NioWebEngine implements NioEngine {
     const threads =
       caps.crossOriginIsolated && caps.sharedArrayBuffer ? Math.min(cores, 8) : 1;
 
+    if (backend.kind === "wasm-simd" && loraBytes) {
+      loraFallbackReason =
+        "WASM SIMD backend does not support dynamic LoRA adapters yet; falling back to base model";
+      loraBytes = undefined;
+      loraName = undefined;
+    }
+
     await this.unload();
     await backend.load({
       modelId: entry.id,
@@ -486,6 +493,10 @@ export class NioWebEngine implements NioEngine {
       })
       .join("");
 
+    if (opts?.signal?.aborted) {
+      throw new DOMException("Aborted", "AbortError");
+    }
+
     const formatted = `<|im_start|>system\n${systemPrompt}<|im_end|>\n${historyChatml}<|im_start|>user\n${memBlock}${webCtx}${prompt}<|im_end|>\n<|im_start|>assistant\n`;
 
     let text = await this.activeBackend.generateStream(
@@ -518,6 +529,9 @@ export class NioWebEngine implements NioEngine {
       };
 
       for (let attempt = 1; attempt <= maxRetries; attempt++) {
+        if (opts?.signal?.aborted) {
+          break;
+        }
         try {
           await checkDraft(text);
           break;
