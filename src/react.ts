@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { NioWebEngine } from "./engine.js";
+import { NioWebEngine, type NioWebEngineOptions } from "./engine.js";
+import { NioWebGpuRunner } from "./webgpu_runner.js";
 import type {
   BrowserCapabilities,
   CatalogEntry,
@@ -15,6 +16,7 @@ export interface UseNioEngineOptions {
   storageNamespace?: string;
   defaultDevicePref?: DevicePref;
   autoInit?: boolean;
+  engineOptions?: NioWebEngineOptions;
 }
 
 /**
@@ -25,12 +27,17 @@ export function useNioEngine(options: UseNioEngineOptions = {}) {
     storageNamespace = "nio-web-models",
     defaultDevicePref = "gpu",
     autoInit = true,
+    engineOptions,
   } = options;
 
   const engineRef = useRef<NioWebEngine | null>(null);
   if (!engineRef.current) {
-    engineRef.current = new NioWebEngine();
+    engineRef.current = new NioWebEngine({
+      ...engineOptions,
+      webGpuRunner: engineOptions?.webGpuRunner ?? new NioWebGpuRunner(),
+    });
   }
+  const abortRef = useRef<AbortController | null>(null);
 
   const [capabilities, setCapabilities] = useState<BrowserCapabilities | null>(null);
   const [catalog, setCatalog] = useState<CatalogEntry[]>([]);
@@ -50,17 +57,22 @@ export function useNioEngine(options: UseNioEngineOptions = {}) {
   }, []);
 
   const init = useCallback(
-    async (pref: DevicePref = devicePref) => {
+    async (pref: DevicePref = defaultDevicePref) => {
       setErrorText(null);
-      setDevicePref(pref);
       const engine = engineRef.current!;
       await engine.init(storageNamespace, pref);
       const caps = await engine.capabilities();
+      const resolvedPref: DevicePref =
+        pref === "gpu" && !caps.webGpu ? "auto" : pref;
+      if (resolvedPref !== pref) {
+        await engine.init(storageNamespace, resolvedPref);
+      }
+      setDevicePref(resolvedPref);
       setCapabilities(caps);
       await refresh();
       setStatusText("Ready");
     },
-    [devicePref, refresh, storageNamespace]
+    [defaultDevicePref, refresh, storageNamespace]
   );
 
   const pullAndLoad = useCallback(
@@ -136,6 +148,11 @@ export function useNioEngine(options: UseNioEngineOptions = {}) {
     }
   }, [refresh, storageNamespace, unload]);
 
+  const stopGeneration = useCallback(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+  }, []);
+
   const generate = useCallback(
     async (
       prompt: string,
@@ -144,11 +161,16 @@ export function useNioEngine(options: UseNioEngineOptions = {}) {
     ): Promise<GenerateSummary> => {
       setIsBusy(true);
       setErrorText(null);
+      const controller = new AbortController();
+      abortRef.current = controller;
+      const onExternalAbort = () => controller.abort();
+      opts.signal?.addEventListener("abort", onExternalAbort, { once: true });
       try {
         return await engineRef.current!.generateStream(
           prompt,
           {
             ...opts,
+            signal: controller.signal,
             onStage: (stage) => {
               setStatusText(stage);
               opts.onStage?.(stage);
@@ -161,6 +183,8 @@ export function useNioEngine(options: UseNioEngineOptions = {}) {
         setErrorText(msg);
         throw err;
       } finally {
+        opts.signal?.removeEventListener("abort", onExternalAbort);
+        abortRef.current = null;
         setIsBusy(false);
       }
     },
@@ -199,6 +223,7 @@ export function useNioEngine(options: UseNioEngineOptions = {}) {
     switchDevicePref,
     clearCache,
     generate,
+    stopGeneration,
     teach,
   };
 }

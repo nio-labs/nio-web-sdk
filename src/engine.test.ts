@@ -4,8 +4,8 @@ import { NioWebEngine } from "./engine.js";
 import { GgufBpeTokenizer, parseGguf } from "./gguf_parser.js";
 import { parseAnyLora } from "./lora.js";
 import { ORCA_PODS, parseLeadRoute, podArtifactFilename } from "./orca_pods.js";
-import { MemoryStorage } from "./storage.js";
-import type { WllamaLike } from "./backends.js";
+import { MemoryStorage, fetchWithProgressAndVerify, sha256Hex } from "./storage.js";
+import { recommendedWasmThreads, WebGpuBackend, type WllamaLike } from "./backends.js";
 
 test("NioWebEngine catalog, memory, load fallback, and generateStream", async () => {
   const storage = new MemoryStorage();
@@ -196,7 +196,7 @@ test("parseAnyLora handles multi-MB .tar.gz without DecompressionStream deadlock
 
 test("WasmSimdOptions forwards nCtx/nBatch, reports LoRA fallback on WASM, and honors AbortSignal", async () => {
   const storage = new MemoryStorage();
-  await storage.put("mink-xs-180m-q4_k_m.gguf", new Uint8Array([1, 2, 3, 4]));
+  await storage.put("mink-xs-scout-135m-q4_k_m.gguf", new Uint8Array([1, 2, 3, 4]));
   await storage.put("mink-lora-rust.gguf", new Uint8Array([5, 6, 7, 8]));
 
   let capturedConfig: Record<string, unknown> | undefined;
@@ -235,4 +235,275 @@ test("WasmSimdOptions forwards nCtx/nBatch, reports LoRA fallback on WASM, and h
     (err: unknown) => err instanceof Error && err.name === "AbortError"
   );
   assert.equal(completionCalls, 0);
+});
+
+test("Orca pod switching uses slash-separated modelId to prevent WebGPU baseKey cache collision", async () => {
+  const storage = new MemoryStorage();
+  await storage.put("orca-xs-lead-135m-q4_k_m.gguf", new Uint8Array([1, 2, 3, 4]));
+  for (const pod of ORCA_PODS) {
+    await storage.put(`orca-xs-${pod}-135m-q4_k_m.gguf`, new Uint8Array([1, 2, 3, 4]));
+  }
+
+  const loadedModelIds: string[] = [];
+  const mockWllama: WllamaLike = {
+    async loadModel() {},
+    async createCompletion(prompt, opts) {
+      const out = prompt.includes("route") ? "pod-5" : "answer";
+      opts.onNewToken?.(1, new TextEncoder().encode(out), out);
+      return out;
+    },
+    async exit() {},
+  };
+
+  const engine = new NioWebEngine({
+    storage,
+    wasmOptions: {
+      wllamaFactory: () => mockWllama,
+    },
+  });
+
+  // Spy on active backend load via WasmSimdBackend wrapper
+  const origWasmLoad = (engine as unknown as { wasmBackend: { load: (p: { modelId: string }) => Promise<void> } }).wasmBackend.load.bind(
+    (engine as unknown as { wasmBackend: { load: (p: { modelId: string }) => Promise<void> } }).wasmBackend
+  );
+  (engine as unknown as { wasmBackend: { load: (p: { modelId: string }) => Promise<void> } }).wasmBackend.load = async (
+    params: { modelId: string }
+  ) => {
+    loadedModelIds.push(params.modelId);
+    await origWasmLoad(params);
+  };
+
+  await engine.init("browser-models", "cpu");
+  await engine.load("orca-xs");
+  await engine.generateStream("Hello there", { pod: "pod-5", useWeb: false }, () => {});
+  await engine.generateStream("Write rust code", { pod: "pod-0", useWeb: false }, () => {});
+
+  assert.ok(loadedModelIds.includes("orca-xs"));
+  assert.ok(loadedModelIds.includes("orca-xs/pod-5"));
+  assert.ok(loadedModelIds.includes("orca-xs/pod-0"));
+  assert.ok(!loadedModelIds.some((id) => id.startsWith("orca-xs:")));
+});
+
+test("fetchWithProgressAndVerify handles known Content-Length, chunked streams, and SHA-256 check", async () => {
+  const payload = new Uint8Array([10, 20, 30, 40, 50, 60]);
+  const expected = await sha256Hex(payload);
+  const origFetch = globalThis.fetch;
+
+  try {
+    // 1. Known Content-Length path
+    globalThis.fetch = (async () =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(payload.subarray(0, 2));
+            controller.enqueue(payload.subarray(2));
+            controller.close();
+          },
+        }),
+        { status: 200, headers: { "content-length": String(payload.byteLength) } }
+      )) as typeof fetch;
+
+    const got1 = await fetchWithProgressAndVerify("art-1", "https://example.test/a", expected);
+    assert.deepEqual(got1, payload);
+
+    // 2. Unknown Content-Length path
+    globalThis.fetch = (async () =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(payload.subarray(0, 3));
+            controller.enqueue(payload.subarray(3));
+            controller.close();
+          },
+        }),
+        { status: 200 }
+      )) as typeof fetch;
+
+    const got2 = await fetchWithProgressAndVerify("art-2", "https://example.test/b", expected);
+    assert.deepEqual(got2, payload);
+
+    // 3. Mismatch rejects
+    await assert.rejects(
+      () => fetchWithProgressAndVerify("art-3", "https://example.test/c", "0".repeat(64)),
+      /SHA-256 mismatch/
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("recommendedWasmThreads avoids Hyper-Threading contention and WasmSimdOptions.threads overrides", async () => {
+  assert.equal(recommendedWasmThreads(8, false, true), 1);
+  assert.equal(recommendedWasmThreads(8, true, false), 1);
+  assert.equal(recommendedWasmThreads(8, true, true), 4);
+  assert.equal(recommendedWasmThreads(16, true, true), 6);
+  assert.equal(recommendedWasmThreads(4, true, true), 4);
+
+  const storage = new MemoryStorage();
+  await storage.put("mink-xs-scout-135m-q4_k_m.gguf", new Uint8Array([1, 2, 3, 4]));
+  let capturedConfig: Record<string, unknown> | undefined;
+  const mockWllama: WllamaLike = {
+    async loadModel(_blobs, config) {
+      capturedConfig = config;
+    },
+    async createCompletion() {
+      return "ok";
+    },
+    async exit() {},
+  };
+
+  const engine = new NioWebEngine({
+    storage,
+    wasmOptions: {
+      threads: 3,
+      wllamaFactory: () => mockWllama,
+    },
+  });
+  await engine.init("browser-models", "cpu");
+  await engine.load("mink-xs");
+  assert.equal(capturedConfig?.n_threads, 3);
+});
+
+test("WebGpuBackend.probeSupport reports diagnostic reason when navigator.gpu is unavailable", async () => {
+  const probe = await WebGpuBackend.probeSupport();
+  assert.equal(probe.supported, false);
+  assert.equal(probe.reason, "no-navigator-gpu");
+});
+
+test("NioWebEngine.load streams via storage.getFile without buffering full modelBytes in JS RAM", async () => {
+  const fileBlob = new File([new Uint8Array([1, 2, 3, 4, 5])], "mink-xs-scout-135m-q4_k_m.gguf");
+  let getCalled = false;
+  const fileStorage = {
+    kind: "opfs" as const,
+    async has(key: string) {
+      return key === "mink-xs-scout-135m-q4_k_m.gguf";
+    },
+    async get() {
+      getCalled = true;
+      return null;
+    },
+    async getFile(key: string) {
+      return key === "mink-xs-scout-135m-q4_k_m.gguf" ? fileBlob : null;
+    },
+    async put() {},
+    async delete() {},
+  };
+
+  let receivedBlob: Blob | undefined;
+  const mockWllama: WllamaLike = {
+    async loadModel(blobs) {
+      receivedBlob = blobs[0];
+    },
+    async createCompletion() {
+      return "ok";
+    },
+    async exit() {},
+  };
+
+  const engine = new NioWebEngine({
+    storage: fileStorage,
+    wasmOptions: { wllamaFactory: () => mockWllama },
+  });
+  await engine.init("browser-models", "cpu");
+  await engine.load("mink-xs");
+  assert.equal(getCalled, false);
+  assert.equal(receivedBlob, fileBlob);
+});
+
+test("NioWebEngine Owl auto-routing switches folios between turns and defaults creative temperature", async () => {
+  const storage = new MemoryStorage();
+  await storage.put("owl-0.5b-q4_k_m.gguf", new Uint8Array([1, 2, 3, 4]));
+  await storage.put("owl-0.5b.folio-romance.tar.gz", new Uint8Array([1, 2, 3, 4]));
+  await storage.put("owl-0.5b.folio-kids.tar.gz", new Uint8Array([5, 6, 7, 8]));
+  await storage.put("owl-0.5b.folio-finance.tar.gz", new Uint8Array([9, 10, 11, 12]));
+
+  const origNav = globalThis.navigator;
+  const hadOwnGpu = Object.prototype.hasOwnProperty.call(origNav, "gpu");
+  const origGpuDesc = Object.getOwnPropertyDescriptor(origNav, "gpu");
+  Object.defineProperty(origNav, "gpu", {
+    configurable: true,
+    value: {
+      async requestAdapter() {
+        return {
+          info: { description: "Mock WebGPU Adapter" },
+          async requestDevice() {
+            return {};
+          },
+        };
+      },
+    },
+  });
+
+  const loadCalls: Array<{ modelId: string; loraBytes?: Uint8Array }> = [];
+  const genTemps: number[] = [];
+  const mockRunner = {
+    pipelineInfo: { adapterName: "Mock", arch: "qwen2", nLayers: 1, vocabSize: 10 },
+    async load(modelId: string, _bytes: Uint8Array, loraBytes?: Uint8Array) {
+      loadCalls.push({ modelId, loraBytes });
+    },
+    async generateStream(
+      _prompt: string,
+      opts: { temperature: number },
+      onToken: (t: string) => void
+    ) {
+      genTemps.push(opts.temperature);
+      onToken("ok");
+      return "ok";
+    },
+    async unload() {},
+  };
+
+  try {
+    const engine = new NioWebEngine({
+      storage,
+      webGpuRunner: mockRunner,
+    });
+    await engine.init("browser-models", "gpu");
+    await engine.load("owl");
+
+    // Turn 1: romance prompt -> loads folio-romance and defaults creative temp 0.6
+    const r1 = await engine.generateStream("Write a romance couple story", { useWeb: false }, () => {});
+    assert.equal(r1.routedPod, "folio-romance");
+    assert.equal(r1.usedLora, "folio-romance");
+
+    // Turn 2: kids prompt -> must re-route to folio-kids rather than staying stuck on folio-romance
+    const r2 = await engine.generateStream(
+      "Write me a kid stories about little bird",
+      { useWeb: false },
+      () => {}
+    );
+    assert.equal(r2.routedPod, "folio-kids");
+    assert.equal(r2.usedLora, "folio-kids");
+
+    // Turn 3: finance prompt -> routes to folio-finance and defaults grounded temp 0.0
+    const r3 = await engine.generateStream(
+      "Analyze quarterly revenue and profit margin",
+      { useWeb: false },
+      () => {}
+    );
+    assert.equal(r3.routedPod, "folio-finance");
+    assert.equal(r3.usedLora, "folio-finance");
+
+    assert.deepEqual(genTemps, [0.6, 0.6, 0.0]);
+    assert.deepEqual(
+      loadCalls.map((c) => c.modelId),
+      ["owl", "owl:folio-romance", "owl:folio-kids", "owl:folio-finance"]
+    );
+
+    // Explicit load-time LoRA remains pinned until unloaded/reloaded
+    await engine.load("owl", "folio-romance");
+    const r4 = await engine.generateStream(
+      "Write me a kid stories about little bird",
+      { useWeb: false },
+      () => {}
+    );
+    assert.equal(r4.routedPod, "folio-romance");
+    assert.equal(r4.usedLora, "folio-romance");
+  } finally {
+    if (hadOwnGpu && origGpuDesc) {
+      Object.defineProperty(origNav, "gpu", origGpuDesc);
+    } else {
+      delete (origNav as unknown as { gpu?: unknown }).gpu;
+    }
+  }
 });

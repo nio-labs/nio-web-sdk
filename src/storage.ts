@@ -4,6 +4,7 @@ export interface WebStorageBackend {
   readonly kind: "opfs" | "indexeddb" | "memory";
   has(key: string): Promise<boolean>;
   get(key: string): Promise<Uint8Array | null>;
+  getFile?(key: string): Promise<File | null>;
   put(key: string, data: Uint8Array): Promise<void>;
   delete(key: string): Promise<void>;
 }
@@ -56,23 +57,67 @@ export class OpfsStorage implements WebStorageBackend {
     }
   }
 
-  async get(key: string): Promise<Uint8Array | null> {
+  async getFile(key: string): Promise<File | null> {
     try {
       const d = await this.dir();
       const fh = await d.getFileHandle(key);
-      const file = await fh.getFile();
-      return new Uint8Array(await file.arrayBuffer());
+      return await fh.getFile();
     } catch {
       return null;
     }
+  }
+
+  async get(key: string): Promise<Uint8Array | null> {
+    const file = await this.getFile(key);
+    if (!file) return null;
+    return new Uint8Array(await file.arrayBuffer());
   }
 
   async put(key: string, data: Uint8Array): Promise<void> {
     const d = await this.dir();
     const fh = await d.getFileHandle(key, { create: true });
     const writable = await fh.createWritable();
-    await writable.write(data as unknown as BufferSource);
-    await writable.close();
+    try {
+      await writable.write(data as unknown as BufferSource);
+      await writable.close();
+    } catch (err) {
+      await writable.abort().catch(() => {});
+      await d.removeEntry(key).catch(() => {});
+      throw err;
+    }
+  }
+
+  /**
+   * Streams a response body directly to OPFS without buffering the whole artifact in JS heap.
+   */
+  async putStream(
+    key: string,
+    stream: ReadableStream<Uint8Array>,
+    onChunk?: (downloadedBytes: number) => void
+  ): Promise<number> {
+    const d = await this.dir();
+    const fh = await d.getFileHandle(key, { create: true });
+    const writable = await fh.createWritable();
+    const reader = stream.getReader();
+    let downloaded = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          await writable.write(value as unknown as BufferSource);
+          downloaded += value.byteLength;
+          onChunk?.(downloaded);
+        }
+      }
+      await writable.close();
+      return downloaded;
+    } catch (err) {
+      await reader.cancel().catch(() => {});
+      await writable.abort().catch(() => {});
+      await d.removeEntry(key).catch(() => {});
+      throw err;
+    }
   }
 
   async delete(key: string): Promise<void> {
@@ -172,8 +217,13 @@ export async function sha256Hex(bytes: Uint8Array): Promise<string> {
     .join("");
 }
 
+function hasExpectedSha256(expectedSha256: string): boolean {
+  return Boolean(expectedSha256 && expectedSha256.trim().length === 64);
+}
+
 /**
  * Streams an artifact over HTTP with progress callbacks and optional SHA-256 verification.
+ * Pre-allocates a single buffer when Content-Length is known to avoid 2x heap spikes.
  */
 export async function fetchWithProgressAndVerify(
   artifactId: string,
@@ -185,7 +235,8 @@ export async function fetchWithProgressAndVerify(
   if (!resp.ok) {
     throw new Error(`HTTP ${resp.status} while downloading ${artifactId}`);
   }
-  const totalBytes = Number(resp.headers.get("content-length") ?? "0");
+  const rawLen = Number(resp.headers.get("content-length") ?? "0");
+  const totalBytes = Number.isFinite(rawLen) && rawLen > 0 ? rawLen : 0;
   if (!resp.body) {
     const buf = new Uint8Array(await resp.arrayBuffer());
     onProgress?.({ artifactId, downloadedBytes: buf.byteLength, totalBytes: buf.byteLength });
@@ -193,17 +244,33 @@ export async function fetchWithProgressAndVerify(
   }
 
   const reader = resp.body.getReader();
+  let prealloc: Uint8Array | null = totalBytes > 0 ? new Uint8Array(totalBytes) : null;
   const chunks: Uint8Array[] = [];
   let downloaded = 0;
 
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
-    if (value) {
-      chunks.push(value);
+    if (value && value.byteLength > 0) {
+      if (prealloc && downloaded + value.byteLength <= prealloc.byteLength) {
+        prealloc.set(value, downloaded);
+      } else {
+        if (prealloc) {
+          if (downloaded > 0) {
+            chunks.push(prealloc.subarray(0, downloaded).slice());
+          }
+          prealloc = null;
+        }
+        chunks.push(value);
+      }
       downloaded += value.byteLength;
       onProgress?.({ artifactId, downloadedBytes: downloaded, totalBytes });
     }
+  }
+
+  if (prealloc) {
+    const exact = downloaded === prealloc.byteLength ? prealloc : prealloc.subarray(0, downloaded);
+    return verifyOrThrow(artifactId, exact, expectedSha256);
   }
 
   const merged = new Uint8Array(downloaded);
@@ -216,12 +283,47 @@ export async function fetchWithProgressAndVerify(
   return verifyOrThrow(artifactId, merged, expectedSha256);
 }
 
+/**
+ * Downloads an artifact directly into `storage`, streaming straight to OPFS when no SHA-256
+ * digest needs to be verified in memory.
+ */
+export async function pullArtifactToStorage(
+  storage: WebStorageBackend,
+  artifactId: string,
+  filename: string,
+  url: string,
+  expectedSha256: string,
+  onProgress?: (progress: PullProgress) => void
+): Promise<void> {
+  if (storage instanceof OpfsStorage && !hasExpectedSha256(expectedSha256)) {
+    const resp = await fetch(url);
+    if (!resp.ok) {
+      throw new Error(`HTTP ${resp.status} while downloading ${artifactId}`);
+    }
+    const rawLen = Number(resp.headers.get("content-length") ?? "0");
+    const totalBytes = Number.isFinite(rawLen) && rawLen > 0 ? rawLen : 0;
+    if (resp.body) {
+      await storage.putStream(filename, resp.body, (downloadedBytes) => {
+        onProgress?.({ artifactId, downloadedBytes, totalBytes });
+      });
+      return;
+    }
+    const buf = new Uint8Array(await resp.arrayBuffer());
+    onProgress?.({ artifactId, downloadedBytes: buf.byteLength, totalBytes: buf.byteLength });
+    await storage.put(filename, buf);
+    return;
+  }
+
+  const bytes = await fetchWithProgressAndVerify(artifactId, url, expectedSha256, onProgress);
+  await storage.put(filename, bytes);
+}
+
 async function verifyOrThrow(
   artifactId: string,
   bytes: Uint8Array,
   expectedSha256: string
 ): Promise<Uint8Array> {
-  if (expectedSha256 && expectedSha256.trim().length === 64) {
+  if (hasExpectedSha256(expectedSha256)) {
     const actual = await sha256Hex(bytes);
     if (actual.toLowerCase() !== expectedSha256.trim().toLowerCase()) {
       throw new Error(

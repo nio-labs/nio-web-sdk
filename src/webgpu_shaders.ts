@@ -624,6 +624,85 @@ fn main(@builtin(workgroup_id) wg_id: vec3<u32>, @builtin(local_invocation_id) l
 }
 `;
 
+export const SHADER_LORA_PROJ_A = /* wgsl */ `
+// Pass 1: a_proj[r] = scale * dot(lora_a[r, :], x) with coalesced reads across in_dim
+struct LoraParams {
+    in_dim: u32,
+    out_dim: u32,
+    rank: u32,
+    scale: f32,
+}
+@group(0) @binding(0) var<uniform> params: LoraParams;
+@group(0) @binding(1) var<storage, read> lora_a: array<f32>;
+@group(0) @binding(2) var<storage, read> x: array<f32>;
+@group(0) @binding(3) var<storage, read_write> a_proj: array<f32>;
+var<workgroup> partial: array<f32, 64>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wg_id: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let r = wg_id.x;
+    if (r >= params.rank) { return; }
+    let tid = lid.x;
+    let a_base = r * params.in_dim;
+    var acc: f32 = 0.0;
+    var i = tid;
+    loop {
+        if (i >= params.in_dim) { break; }
+        acc += lora_a[a_base + i] * x[i];
+        i += 64u;
+    }
+    partial[tid] = acc;
+    workgroupBarrier();
+    var stride = 32u;
+    loop {
+        if (stride == 0u) { break; }
+        if (tid < stride) { partial[tid] += partial[tid + stride]; }
+        workgroupBarrier();
+        stride = stride >> 1u;
+    }
+    if (tid == 0u) {
+        a_proj[r] = partial[0] * params.scale;
+    }
+}
+`;
+
+export const SHADER_LORA_PROJ_B = /* wgsl */ `
+// Pass 2: y[row] += sum_{r=0..rank-1} lora_b[row * rank + r] * a_proj[r]
+struct LoraParams {
+    in_dim: u32,
+    out_dim: u32,
+    rank: u32,
+    scale: f32,
+}
+@group(0) @binding(0) var<uniform> params: LoraParams;
+@group(0) @binding(1) var<storage, read> lora_b: array<f32>;
+@group(0) @binding(2) var<storage, read> a_proj: array<f32>;
+@group(0) @binding(3) var<storage, read_write> y: array<f32>;
+var<workgroup> a_shared: array<f32, 256>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wg_id: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let tid = lid.x;
+    let r_lim = min(params.rank, 256u);
+    var ri = tid;
+    loop {
+        if (ri >= r_lim) { break; }
+        a_shared[ri] = a_proj[ri];
+        ri += 64u;
+    }
+    workgroupBarrier();
+
+    let row = (wg_id.x + wg_id.y * 65535u) * 64u + tid;
+    if (row >= params.out_dim) { return; }
+    let b_base = row * params.rank;
+    var acc: f32 = 0.0;
+    for (var r: u32 = 0u; r < r_lim; r = r + 1u) {
+        acc += lora_b[b_base + r] * a_shared[r];
+    }
+    y[row] += acc;
+}
+`;
+
 export const SHADER_RMSNORM = /* wgsl */ `
 struct RmsParams { dim: u32, eps: f32 }
 @group(0) @binding(0) var<uniform> params: RmsParams;
@@ -1126,6 +1205,96 @@ fn main(@builtin(workgroup_id) wg_id: vec3<u32>, @builtin(local_invocation_id) l
     let r_lim = min(params.rank, 64u);
     for (var r: u32 = 0u; r < r_lim; r = r + 1u) {
         acc += lora_b[b_base + r] * a_proj[r];
+    }
+    y[b * params.out_dim + row] += acc;
+}
+`;
+
+export const SHADER_LORA_PROJ_A_BATCH = /* wgsl */ `
+struct LoraBatchParams {
+    in_dim: u32,
+    out_dim: u32,
+    rank: u32,
+    scale: f32,
+    batch_len: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+}
+@group(0) @binding(0) var<uniform> params: LoraBatchParams;
+@group(0) @binding(1) var<storage, read> lora_a: array<f32>;
+@group(0) @binding(2) var<storage, read> x: array<f32>;
+@group(0) @binding(3) var<storage, read_write> a_proj: array<f32>;
+var<workgroup> partial: array<f32, 64>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wg_id: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let r = wg_id.x;
+    let b = wg_id.z;
+    if (r >= params.rank || b >= params.batch_len) { return; }
+    let tid = lid.x;
+    let a_base = r * params.in_dim;
+    let x_base = b * params.in_dim;
+    var acc: f32 = 0.0;
+    var i = tid;
+    loop {
+        if (i >= params.in_dim) { break; }
+        acc += lora_a[a_base + i] * x[x_base + i];
+        i += 64u;
+    }
+    partial[tid] = acc;
+    workgroupBarrier();
+    var stride = 32u;
+    loop {
+        if (stride == 0u) { break; }
+        if (tid < stride) { partial[tid] += partial[tid + stride]; }
+        workgroupBarrier();
+        stride = stride >> 1u;
+    }
+    if (tid == 0u) {
+        a_proj[b * params.rank + r] = partial[0] * params.scale;
+    }
+}
+`;
+
+export const SHADER_LORA_PROJ_B_BATCH = /* wgsl */ `
+struct LoraBatchParams {
+    in_dim: u32,
+    out_dim: u32,
+    rank: u32,
+    scale: f32,
+    batch_len: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+}
+@group(0) @binding(0) var<uniform> params: LoraBatchParams;
+@group(0) @binding(1) var<storage, read> lora_b: array<f32>;
+@group(0) @binding(2) var<storage, read> a_proj: array<f32>;
+@group(0) @binding(3) var<storage, read_write> y: array<f32>;
+var<workgroup> a_shared: array<f32, 256>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wg_id: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let b = wg_id.z;
+    if (b >= params.batch_len) { return; }
+    let tid = lid.x;
+    let r_lim = min(params.rank, 256u);
+    let a_off = b * params.rank;
+    var ri = tid;
+    loop {
+        if (ri >= r_lim) { break; }
+        a_shared[ri] = a_proj[a_off + ri];
+        ri += 64u;
+    }
+    workgroupBarrier();
+
+    let row = (wg_id.x + wg_id.y * 65535u) * 64u + tid;
+    if (row >= params.out_dim) { return; }
+    let b_base = row * params.rank;
+    var acc: f32 = 0.0;
+    for (var r: u32 = 0u; r < r_lim; r = r + 1u) {
+        acc += lora_b[b_base + r] * a_shared[r];
     }
     y[b * params.out_dim + row] += acc;
 }

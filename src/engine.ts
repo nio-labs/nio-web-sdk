@@ -2,6 +2,7 @@ import {
   WasmSimdBackend,
   WebGpuBackend,
   detectBrowserCapabilities,
+  recommendedWasmThreads,
   selectBackendKind,
   type WasmSimdOptions,
   type WebGpuRunner,
@@ -19,7 +20,7 @@ import {
 import { owlFolioSystemPrompt, parseOwlFolio, routeOwlFolio } from "./owl_folios.js";
 import {
   createWebStorage,
-  fetchWithProgressAndVerify,
+  pullArtifactToStorage,
   type WebStorageBackend,
 } from "./storage.js";
 import type {
@@ -36,8 +37,11 @@ import type {
   VerifyHook,
 } from "./types.js";
 
-async function fetchBrowserWebGrounding(query: string): Promise<string | null> {
-  if (typeof fetch !== "function") return null;
+async function fetchBrowserWebGrounding(
+  query: string,
+  externalSignal?: AbortSignal
+): Promise<string | null> {
+  if (typeof fetch !== "function" || externalSignal?.aborted) return null;
   try {
     const clean = query
       .trim()
@@ -47,6 +51,8 @@ async function fetchBrowserWebGrounding(query: string): Promise<string | null> {
     if (!clean) return null;
     const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
     const timer = ctrl ? setTimeout(() => ctrl.abort(), 3500) : null;
+    const onExternalAbort = () => ctrl?.abort();
+    externalSignal?.addEventListener("abort", onExternalAbort, { once: true });
     try {
       const searchUrl = `https://en.wikipedia.org/w/api.php?action=opensearch&search=${encodeURIComponent(clean)}&limit=1&namespace=0&format=json&origin=*`;
       const sr = await fetch(searchUrl, { signal: ctrl?.signal });
@@ -61,6 +67,7 @@ async function fetchBrowserWebGrounding(query: string): Promise<string | null> {
       return extract ? (extract.length > 420 ? `${extract.slice(0, 420)}...` : extract) : null;
     } finally {
       if (timer !== null) clearTimeout(timer);
+      externalSignal?.removeEventListener("abort", onExternalAbort);
     }
   } catch {
     return null;
@@ -116,6 +123,9 @@ export class NioWebEngine implements NioEngine {
   private activeBackend: WebInferenceBackend | null = null;
   private loadedModel: LoadedModel | null = null;
   private activeLoadedArtifact: string | null = null;
+  private pinnedLora?: string;
+  private cachedCapabilities: BrowserCapabilities | null = null;
+  private loadedThreads = 1;
   private verifyHook: VerifyHook | null = null;
 
   constructor(private readonly options: NioWebEngineOptions = {}) {
@@ -131,12 +141,16 @@ export class NioWebEngine implements NioEngine {
   }
 
   async capabilities(): Promise<BrowserCapabilities> {
-    return detectBrowserCapabilities();
+    if (!this.cachedCapabilities) {
+      this.cachedCapabilities = await detectBrowserCapabilities();
+    }
+    return this.cachedCapabilities;
   }
 
   async init(modelsDir: string, devicePref: DevicePref = "auto"): Promise<void> {
     this.modelsDir = modelsDir || "nio-models";
     this.devicePref = devicePref;
+    this.cachedCapabilities = null;
     if (!this.options.storage) {
       this.storage = createWebStorage(this.modelsDir);
     }
@@ -173,8 +187,14 @@ export class NioWebEngine implements NioEngine {
         downloadedArtifacts.push(art.id);
         continue;
       }
-      const bytes = await fetchWithProgressAndVerify(art.id, art.url, art.sha256, onProgress);
-      await this.storage.put(art.filename, bytes);
+      await pullArtifactToStorage(
+        this.storage,
+        art.id,
+        art.filename,
+        art.url,
+        art.sha256,
+        onProgress
+      );
       downloadedArtifacts.push(art.id);
     }
 
@@ -183,6 +203,14 @@ export class NioWebEngine implements NioEngine {
       downloadedArtifacts,
       storageKind: this.storage.kind,
     };
+  }
+
+  private async readStoredModel(filename: string): Promise<{ modelFile?: File; modelBytes?: Uint8Array }> {
+    const file = await this.storage.getFile?.(filename);
+    if (file) return { modelFile: file };
+    const bytes = await this.storage.get(filename);
+    if (bytes) return { modelBytes: bytes };
+    return {};
   }
 
   async load(tier: string, lora?: string): Promise<LoadedModel> {
@@ -195,8 +223,8 @@ export class NioWebEngine implements NioEngine {
     if (!primary) {
       throw new Error(`Tier '${tier}' has no primary model artifact`);
     }
-    const modelBytes = await this.storage.get(primary.filename);
-    if (!modelBytes) {
+    const { modelFile, modelBytes } = await this.readStoredModel(primary.filename);
+    if (!modelFile && !modelBytes) {
       throw new Error(
         `Model artifact '${primary.filename}' is not downloaded yet; call pull('${entry.id}') first`
       );
@@ -205,28 +233,30 @@ export class NioWebEngine implements NioEngine {
     let loraBytes: Uint8Array | undefined;
     let loraName: string | undefined;
     let loraFallbackReason: string | undefined;
+    let pinnedLora: string | undefined;
     const lNorm = lora?.trim().toLowerCase() ?? "";
     if (lNorm && lNorm !== "no-loras" && lNorm !== "none" && lNorm !== "auto") {
       const lTrim = lora!.trim();
-      const candidates = [
-        lTrim,
-        `${lTrim}.gguf`,
-        `mink-lora-${lTrim}.gguf`,
-      ];
+      const parsedFolio = entry.id.startsWith("owl") ? parseOwlFolio(lTrim) : null;
+      const folioPrefix = entry.id === "owl-xs" ? "owl-xs-135m" : "owl-0.5b";
+      const candidates = parsedFolio
+        ? [`${folioPrefix}.${parsedFolio}.tar.gz`, lTrim, `${lTrim}.gguf`]
+        : [lTrim, `${lTrim}.gguf`, `mink-lora-${lTrim}.gguf`];
       for (const cand of candidates) {
         const storedLora = await this.storage.get(cand);
         if (storedLora) {
           loraBytes = storedLora;
-          loraName = cand;
+          loraName = parsedFolio ?? cand;
           break;
         }
       }
+      pinnedLora = parsedFolio ?? loraName ?? lTrim;
       if (!loraBytes) {
         loraFallbackReason = `LoRA '${lTrim}' not found in browser storage; falling back to base model`;
       }
     }
 
-    const caps = await detectBrowserCapabilities();
+    const caps = await this.capabilities();
     const backendKind = selectBackendKind(
       this.devicePref,
       entry.preferredWebBackend,
@@ -236,9 +266,12 @@ export class NioWebEngine implements NioEngine {
     const backend: WebInferenceBackend =
       backendKind === "webgpu" ? this.webGpuBackend : this.wasmBackend;
 
-    const cores = typeof navigator !== "undefined" ? navigator.hardwareConcurrency || 4 : 4;
-    const threads =
-      caps.crossOriginIsolated && caps.sharedArrayBuffer ? Math.min(cores, 8) : 1;
+    const cores = typeof navigator !== "undefined" ? navigator.hardwareConcurrency : undefined;
+    const threads = recommendedWasmThreads(
+      cores,
+      caps.crossOriginIsolated,
+      caps.sharedArrayBuffer
+    );
 
     if (backend.kind === "wasm-simd" && loraBytes) {
       loraFallbackReason =
@@ -250,6 +283,7 @@ export class NioWebEngine implements NioEngine {
     await this.unload();
     await backend.load({
       modelId: entry.id,
+      modelFile,
       modelBytes,
       loraBytes,
       threads,
@@ -257,6 +291,8 @@ export class NioWebEngine implements NioEngine {
 
     this.activeBackend = backend;
     this.activeLoadedArtifact = primary.filename;
+    this.pinnedLora = pinnedLora;
+    this.loadedThreads = threads;
     this.loadedModel = {
       tierId: entry.id,
       backend: backend.kind,
@@ -274,6 +310,7 @@ export class NioWebEngine implements NioEngine {
       this.activeBackend = null;
     }
     this.activeLoadedArtifact = null;
+    this.pinnedLora = undefined;
     this.loadedModel = null;
   }
 
@@ -328,7 +365,7 @@ export class NioWebEngine implements NioEngine {
       if (opts?.folio === "no-folios") {
         if (useWeb) {
           opts?.onStage?.("Scouting web...");
-          const snippet = await fetchBrowserWebGrounding(prompt);
+          const snippet = await fetchBrowserWebGrounding(prompt, opts?.signal);
           if (snippet) {
             webCtx = `[Live Web Search Results]\n- ${snippet}\n\n`;
           }
@@ -337,33 +374,34 @@ export class NioWebEngine implements NioEngine {
         const explicitFolio =
           (opts?.folio && opts.folio !== "auto" ? parseOwlFolio(opts.folio) : null) ??
           parseOwlFolio(opts?.lora ?? "") ??
-          parseOwlFolio(this.loadedModel.loraName ?? "");
+          parseOwlFolio(this.pinnedLora ?? "");
         const folio = explicitFolio ?? routeOwlFolio(prompt);
         routedPod = folio;
         systemPrompt = owlFolioSystemPrompt(folio);
+        if (opts?.temperature === undefined) {
+          effectiveOpts.temperature =
+            folio === "folio-encyclopedia" || folio === "folio-finance" ? 0.0 : 0.6;
+        }
         if (this.activeBackend.kind === "webgpu" && this.loadedModel.loraName !== folio) {
           const folioPrefix = this.loadedModel.tierId === "owl-xs" ? "owl-xs-135m" : "owl-0.5b";
           const folioFile = `${folioPrefix}.${folio}.tar.gz`;
           const folioBytes = await this.storage.get(folioFile);
-          const baseBytes = await this.storage.get(this.loadedModel.primaryArtifact);
-          if (folioBytes && baseBytes) {
+          const base = await this.readStoredModel(this.loadedModel.primaryArtifact);
+          if (folioBytes && (base.modelFile || base.modelBytes)) {
             opts?.onStage?.(`Applying Owl ${folio} LoRA...`);
-            const caps = await detectBrowserCapabilities();
-            const cores = typeof navigator !== "undefined" ? navigator.hardwareConcurrency || 4 : 4;
-            const threads =
-              caps.crossOriginIsolated && caps.sharedArrayBuffer ? Math.min(cores, 8) : 1;
             await this.activeBackend.load({
               modelId: `${this.loadedModel.tierId}:${folio}`,
-              modelBytes: baseBytes,
+              modelFile: base.modelFile,
+              modelBytes: base.modelBytes,
               loraBytes: folioBytes,
-              threads,
+              threads: this.loadedThreads,
             });
             this.loadedModel.loraName = folio;
           }
         }
         if (useWeb && folio === "folio-encyclopedia") {
           opts?.onStage?.("Scouting web...");
-          const snippet = await fetchBrowserWebGrounding(prompt);
+          const snippet = await fetchBrowserWebGrounding(prompt, opts?.signal);
           if (snippet) {
             webCtx = `[Live Web Search Results]\n- ${snippet}\n\n`;
           }
@@ -371,16 +409,13 @@ export class NioWebEngine implements NioEngine {
       }
     }
     if (this.loadedModel.tierId.startsWith("orca-")) {
-      const caps = await detectBrowserCapabilities();
-      const cores = typeof navigator !== "undefined" ? navigator.hardwareConcurrency || 4 : 4;
-      const threads =
-        caps.crossOriginIsolated && caps.sharedArrayBuffer ? Math.min(cores, 8) : 1;
+      const threads = this.loadedThreads;
 
       const trimmedLower = prompt.trim().toLowerCase();
       const isWhQuestion = /^(what|why|how|when|where|who)\b/.test(trimmedLower);
       if (useWeb && !looksLikeCodeTask(prompt) && (isWhQuestion || prompt.trim().endsWith("?"))) {
         opts?.onStage?.("Scouting web...");
-        const snippet = await fetchBrowserWebGrounding(prompt);
+        const snippet = await fetchBrowserWebGrounding(prompt, opts?.signal);
         if (snippet) {
           webCtx = `[Live Web Search Results]\n- ${snippet}\n\n`;
         }
@@ -395,12 +430,13 @@ export class NioWebEngine implements NioEngine {
 
       if (!pod) {
         if (this.activeLoadedArtifact !== this.loadedModel.primaryArtifact) {
-          const leadBytes = await this.storage.get(this.loadedModel.primaryArtifact);
-          if (leadBytes) {
+          const lead = await this.readStoredModel(this.loadedModel.primaryArtifact);
+          if (lead.modelFile || lead.modelBytes) {
             opts?.onStage?.("Loading Orca Lead router...");
             await this.activeBackend.load({
               modelId: this.loadedModel.tierId,
-              modelBytes: leadBytes,
+              modelFile: lead.modelFile,
+              modelBytes: lead.modelBytes,
               threads,
             });
             this.activeLoadedArtifact = this.loadedModel.primaryArtifact;
@@ -441,35 +477,38 @@ export class NioWebEngine implements NioEngine {
         : systemPromptForPod(pod);
 
       let podFile = podArtifactFilename(this.loadedModel.tierId, pod);
-      let podBytes = await this.storage.get(podFile);
-      if (!podBytes) {
+      let podStored = await this.readStoredModel(podFile);
+      if (!podStored.modelFile && !podStored.modelBytes) {
         const tierDef = this.catalogDefs.find((c) => c.id === this.loadedModel?.tierId);
         const podArt = tierDef?.artifacts.find((a) => a.filename === podFile);
         const podUrl = podArt?.url ?? tierDef?.artifacts[0]?.url?.replace(/[^/]+$/, podFile);
         if (podUrl) {
           try {
             opts?.onStage?.(`Pulling Orca ${pod}...`);
-            const fetched = await fetchWithProgressAndVerify(
+            await pullArtifactToStorage(
+              this.storage,
               `${this.loadedModel.tierId}-${pod}`,
+              podFile,
               podUrl,
               podArt?.sha256 ?? ""
             );
-            await this.storage.put(podFile, fetched);
-            podBytes = fetched;
+            podStored = await this.readStoredModel(podFile);
           } catch {
             // Fall back to secondary pod-0 if available
           }
         }
       }
-      if (!podBytes && this.loadedModel.secondaryArtifact) {
+      if (!podStored.modelFile && !podStored.modelBytes && this.loadedModel.secondaryArtifact) {
         podFile = this.loadedModel.secondaryArtifact;
-        podBytes = await this.storage.get(podFile);
+        podStored = await this.readStoredModel(podFile);
       }
-        if (podBytes && podFile !== this.activeLoadedArtifact) {
+        if ((podStored.modelFile || podStored.modelBytes) && podFile !== this.activeLoadedArtifact) {
           opts?.onStage?.(`Switching to Orca ${pod}...`);
           await this.activeBackend.load({
-            modelId: `${this.loadedModel.tierId}:${pod}`,
-            modelBytes: podBytes,
+            // Use `/` rather than `:` so each pod has a distinct WebGPU baseKey (colon is reserved for `:lora`).
+            modelId: `${this.loadedModel.tierId}/${pod}`,
+            modelFile: podStored.modelFile,
+            modelBytes: podStored.modelBytes,
             threads,
           });
           this.activeLoadedArtifact = podFile;

@@ -12,7 +12,8 @@ export interface WebInferenceBackend {
   readonly kind: WebBackendKind;
   load(params: {
     modelId: string;
-    modelBytes: Uint8Array;
+    modelBytes?: Uint8Array;
+    modelFile?: Blob;
     loraBytes?: Uint8Array;
     threads: number;
   }): Promise<void>;
@@ -58,6 +59,7 @@ export interface WasmSimdOptions {
   wllamaFactory?: WllamaFactory;
   nCtx?: number;
   nBatch?: number;
+  threads?: number;
 }
 
 /**
@@ -72,7 +74,8 @@ export class WasmSimdBackend implements WebInferenceBackend {
 
   async load(params: {
     modelId: string;
-    modelBytes: Uint8Array;
+    modelBytes?: Uint8Array;
+    modelFile?: Blob;
     loraBytes?: Uint8Array;
     threads: number;
   }): Promise<void> {
@@ -83,11 +86,17 @@ export class WasmSimdBackend implements WebInferenceBackend {
       "multi-thread/wllama.wasm": "/wasm/multi-thread/wllama.wasm",
     };
     const wllama = await factory(wasmPaths);
-    const blob = new Blob([params.modelBytes as unknown as BlobPart], {
-      type: "application/octet-stream",
-    });
+    const blob =
+      params.modelFile ??
+      new Blob([(params.modelBytes ?? new Uint8Array()) as unknown as BlobPart], {
+        type: "application/octet-stream",
+      });
+    const threads =
+      this.options.threads !== undefined
+        ? Math.max(1, Math.floor(this.options.threads))
+        : params.threads;
     await wllama.loadModel([blob], {
-      n_threads: params.threads,
+      n_threads: threads,
       n_ctx: this.options.nCtx ?? 2048,
       n_batch: this.options.nBatch ?? 512,
     });
@@ -174,6 +183,7 @@ async function defaultWllamaFactory(): Promise<WllamaFactory> {
 
 export interface WebGpuRunner {
   load(modelId: string, modelBytes: Uint8Array, loraBytes?: Uint8Array): Promise<void>;
+  loadFromFile?(modelId: string, modelFile: Blob, loraBytes?: Uint8Array): Promise<void>;
   generateStream(
     prompt: string,
     opts: Required<Pick<GenerateOpts, "maxTokens" | "temperature" | "topP">> & {
@@ -193,22 +203,35 @@ export class WebGpuBackend implements WebInferenceBackend {
 
   constructor(private readonly runner?: WebGpuRunner) {}
 
-  static async isSupported(): Promise<boolean> {
+  static async probeSupport(): Promise<{
+    supported: boolean;
+    reason: NonNullable<BrowserCapabilities["webGpuReason"]>;
+  }> {
+    if (typeof globalThis !== "undefined" && "isSecureContext" in globalThis && !globalThis.isSecureContext) {
+      return { supported: false, reason: "insecure-context" };
+    }
     if (typeof navigator === "undefined" || !("gpu" in navigator)) {
-      return false;
+      return { supported: false, reason: "no-navigator-gpu" };
     }
     try {
       const gpu = (navigator as Navigator & { gpu?: { requestAdapter(): Promise<unknown> } }).gpu;
       const adapter = await gpu?.requestAdapter();
-      return Boolean(adapter);
+      return adapter
+        ? { supported: true, reason: "ready" }
+        : { supported: false, reason: "no-adapter" };
     } catch {
-      return false;
+      return { supported: false, reason: "error" };
     }
+  }
+
+  static async isSupported(): Promise<boolean> {
+    return (await WebGpuBackend.probeSupport()).supported;
   }
 
   async load(params: {
     modelId: string;
-    modelBytes: Uint8Array;
+    modelBytes?: Uint8Array;
+    modelFile?: Blob;
     loraBytes?: Uint8Array;
     threads: number;
   }): Promise<void> {
@@ -217,7 +240,17 @@ export class WebGpuBackend implements WebInferenceBackend {
         "WebGpuBackend requires a configured WebGpuRunner; falling back to wasm-simd is recommended"
       );
     }
-    await this.runner.load(params.modelId, params.modelBytes, params.loraBytes);
+    if (params.modelFile && this.runner.loadFromFile) {
+      await this.runner.loadFromFile(params.modelId, params.modelFile, params.loraBytes);
+      return;
+    }
+    const bytes =
+      params.modelBytes ??
+      (params.modelFile ? new Uint8Array(await params.modelFile.arrayBuffer()) : undefined);
+    if (!bytes) {
+      throw new Error("WebGpuBackend: missing model bytes or file");
+    }
+    await this.runner.load(params.modelId, bytes, params.loraBytes);
   }
 
   async generateStream(
@@ -247,7 +280,8 @@ export async function detectBrowserCapabilities(): Promise<BrowserCapabilities> 
   const crossOriginIsolated =
     typeof globalThis !== "undefined" && Boolean((globalThis as { crossOriginIsolated?: boolean }).crossOriginIsolated);
   const sharedArrayBuffer = typeof SharedArrayBuffer !== "undefined";
-  const webGpu = await WebGpuBackend.isSupported();
+  const webGpuProbe = await WebGpuBackend.probeSupport();
+  const webGpu = webGpuProbe.supported;
   const opfs =
     typeof navigator !== "undefined" &&
     Boolean(navigator.storage && "getDirectory" in navigator.storage);
@@ -271,6 +305,7 @@ export async function detectBrowserCapabilities(): Promise<BrowserCapabilities> 
     sharedArrayBuffer,
     wasmSimd,
     webGpu,
+    webGpuReason: webGpuProbe.reason,
     opfs,
     indexedDb,
     isLikelyMobile,
@@ -287,6 +322,23 @@ export function selectBackendKind(
   if (devicePref === "cpu") return "wasm-simd";
   if (caps.webGpu && hasWebGpuRunner) return "webgpu";
   return "wasm-simd";
+}
+
+/**
+ * Picks a physical-core-aware WASM pthread count to avoid Hyper-Threading
+ * contention on memory-bandwidth-bound quantized matvec kernels.
+ */
+export function recommendedWasmThreads(
+  hardwareConcurrency: number | undefined,
+  crossOriginIsolated: boolean,
+  sharedArrayBuffer: boolean
+): number {
+  if (!crossOriginIsolated || !sharedArrayBuffer) return 1;
+  const cores =
+    typeof hardwareConcurrency === "number" && Number.isFinite(hardwareConcurrency) && hardwareConcurrency > 0
+      ? Math.floor(hardwareConcurrency)
+      : 4;
+  return cores >= 8 ? Math.min(6, Math.floor(cores / 2)) : Math.min(cores, 4);
 }
 
 export const RECOMMENDED_COOP_COEP_HEADERS = {

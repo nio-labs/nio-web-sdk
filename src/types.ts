@@ -100,6 +100,7 @@ export interface BrowserCapabilities {
   sharedArrayBuffer: boolean;
   wasmSimd: boolean;
   webGpu: boolean;
+  webGpuReason?: "ready" | "insecure-context" | "no-navigator-gpu" | "no-adapter" | "error";
   opfs: boolean;
   indexedDb: boolean;
   isLikelyMobile: boolean;
