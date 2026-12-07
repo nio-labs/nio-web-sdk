@@ -507,3 +507,124 @@ test("NioWebEngine Owl auto-routing switches folios between turns and defaults c
     }
   }
 });
+
+test("GgufBpeTokenizer splits smollm/qwen2 contractions, digits, and punctuation using GGUF metadata", () => {
+  // Even if multi-digit merges exist in vocab, `smollm` / `qwen2` pre-tokenizers must split digits 1-by-1
+  // and split contractions + trailing punctuation cleanly.
+  const tokens = [
+    "<|im_start|>",
+    "<|im_end|>",
+    "I",
+    "'m",
+    "Ġhi",
+    "!",
+    "2",
+    "0",
+    "20",
+    "Ġ",
+    "h",
+    "i",
+    "'",
+    "m",
+  ];
+  const merges = ["2 0", "Ġh i", "' m"];
+  const smollmTok = new GgufBpeTokenizer(
+    tokens,
+    merges,
+    [3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+    { model: "gpt2", pre: "smollm", arch: "llama" }
+  );
+  // Expect: "I" (2), "'m" (3), " " (9), "2" (6), "0" (7) — NOT merged "20" (8) — and "!" (5)
+  assert.deepEqual(smollmTok.encode("I'm 20!"), [2, 3, 9, 6, 7, 5]);
+});
+
+test("GgufBpeTokenizer supports SentencePiece (model='llama', Phi-3.5 scores & byte fallback) and GGUF header parsing", () => {
+  const spTokens = [
+    "<unk>",
+    "<s>",
+    "</s>",
+    "<0x0A>",
+    "<0xE2>",
+    "<0x80>",
+    "<0x99>",
+    "▁",
+    "h",
+    "i",
+    "▁h",
+    "▁hi",
+    "!",
+    "<|im_start|>",
+    "<|im_end|>",
+  ];
+  const spTypes = [3, 3, 3, 6, 6, 6, 6, 1, 1, 1, 1, 1, 1, 4, 4];
+  const spScores = new Array(spTokens.length).fill(-1000);
+  const spTok = new GgufBpeTokenizer(spTokens, [], spTypes, {
+    model: "llama",
+    pre: "default",
+    scores: spScores,
+    addSpacePrefix: true,
+    arch: "llama",
+  });
+
+  // Normal text gets SentencePiece ▁ prefix + lowest-id merge ("▁hi") + byte fallback newline (<0x0A>)
+  assert.deepEqual(spTok.encode("hi\n"), [11, 3]);
+  // Special token + trailing text does not wrongly inject ▁ before "hi" immediately after <|im_start|>
+  assert.deepEqual(spTok.encode("<|im_start|>hi<|im_end|>"), [13, 8, 9, 14]);
+  assert.equal(spTok.isStopToken(14), true);
+  assert.equal(spTok.decodeToken(11), " hi");
+  assert.equal(spTok.decodeToken(3), "\n");
+  assert.equal(spTok.decodeToken(14), "");
+  // Multi-byte UTF-8 <0xE2><0x80><0x99> -> ’
+  assert.equal(spTok.decodeToken(4), "");
+  assert.equal(spTok.decodeToken(5), "");
+  assert.equal(spTok.decodeToken(6), "’");
+
+  // Verify parseGguf captures tokenizerMeta from a binary GGUF v3 header
+  const enc = new TextEncoder();
+  const chunks: Uint8Array[] = [];
+  const pushU32 = (v: number) => {
+    const b = new Uint8Array(4);
+    new DataView(b.buffer).setUint32(0, v, true);
+    chunks.push(b);
+  };
+  const pushU64 = (v: number) => {
+    const b = new Uint8Array(8);
+    new DataView(b.buffer).setBigUint64(0, BigInt(v), true);
+    chunks.push(b);
+  };
+  const pushStr = (s: string) => {
+    const u = enc.encode(s);
+    pushU64(u.byteLength);
+    chunks.push(u);
+  };
+  chunks.push(enc.encode("GGUF"));
+  pushU32(3); // version
+  pushU64(0); // tensor_count
+  pushU64(4); // kv_count
+  pushStr("general.architecture");
+  pushU32(8);
+  pushStr("llama");
+  pushStr("tokenizer.ggml.model");
+  pushU32(8);
+  pushStr("gpt2");
+  pushStr("tokenizer.ggml.pre");
+  pushU32(8);
+  pushStr("smollm");
+  pushStr("tokenizer.ggml.tokens");
+  pushU32(9);
+  pushU32(8);
+  pushU64(1);
+  pushStr("hi");
+
+  const total = chunks.reduce((s, c) => s + c.byteLength, 0);
+  const ggufBytes = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    ggufBytes.set(c, off);
+    off += c.byteLength;
+  }
+  const parsed = parseGguf(ggufBytes);
+  assert.equal(parsed.tokenizerMeta?.model, "gpt2");
+  assert.equal(parsed.tokenizerMeta?.pre, "smollm");
+  assert.equal(parsed.tokenizerMeta?.arch, "llama");
+});

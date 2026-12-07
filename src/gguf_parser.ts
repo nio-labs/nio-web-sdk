@@ -35,6 +35,17 @@ export interface GgufModelConfig {
   eosId: number;
 }
 
+export interface GgufTokenizerMeta {
+  model: string;
+  pre?: string;
+  scores?: number[];
+  addBosToken?: boolean;
+  addSpacePrefix?: boolean;
+  bosId?: number;
+  eosId?: number;
+  arch?: string;
+}
+
 export interface ParsedGguf {
   version: number;
   config: GgufModelConfig;
@@ -43,6 +54,7 @@ export interface ParsedGguf {
   tokens: string[];
   merges: string[];
   tokenTypes: number[];
+  tokenizerMeta?: GgufTokenizerMeta;
 }
 
 export function tensorByteLength(dims: number[], ggmlType: number): number {
@@ -194,6 +206,7 @@ export function parseGguf(bytes: Uint8Array): ParsedGguf {
     "tokenizer.ggml.tokens",
     "tokenizer.ggml.merges",
     "tokenizer.ggml.token_type",
+    "tokenizer.ggml.scores",
   ]);
 
   for (let i = 0; i < kvCount; i++) {
@@ -232,6 +245,19 @@ export function parseGguf(bytes: Uint8Array): ParsedGguf {
   const tokens = (meta.get("tokenizer.ggml.tokens") as string[] | undefined) ?? [];
   const merges = (meta.get("tokenizer.ggml.merges") as string[] | undefined) ?? [];
   const tokenTypes = (meta.get("tokenizer.ggml.token_type") as number[] | undefined) ?? [];
+  const scores = (meta.get("tokenizer.ggml.scores") as number[] | undefined) ?? undefined;
+  const tokenizerModel = String(meta.get("tokenizer.ggml.model") ?? "gpt2");
+  const tokenizerPre =
+    typeof meta.get("tokenizer.ggml.pre") === "string"
+      ? String(meta.get("tokenizer.ggml.pre"))
+      : undefined;
+  const addBosRaw = meta.get("tokenizer.ggml.add_bos_token");
+  const addBosToken = addBosRaw === true || addBosRaw === 1;
+  const addSpaceRaw = meta.get("tokenizer.ggml.add_space_prefix");
+  const addSpacePrefix =
+    addSpaceRaw === undefined
+      ? tokenizerModel === "llama"
+      : addSpaceRaw === true || addSpaceRaw === 1;
 
   const dim = getNum(`${arch}.embedding_length`, 576);
   const nHeads = getNum(`${arch}.attention.head_count`, 9);
@@ -261,26 +287,77 @@ export function parseGguf(bytes: Uint8Array): ParsedGguf {
     tokens,
     merges,
     tokenTypes,
+    tokenizerMeta: {
+      model: tokenizerModel,
+      pre: tokenizerPre,
+      scores,
+      addBosToken,
+      addSpacePrefix,
+      bosId: config.bosId,
+      eosId: config.eosId,
+      arch,
+    },
   };
 }
 
+function selectBpePreRegex(meta?: GgufTokenizerMeta): RegExp {
+  const pre = meta?.pre?.toLowerCase() ?? "";
+  const arch = meta?.arch?.toLowerCase() ?? "";
+  if (
+    pre === "qwen2" ||
+    pre === "smollm" ||
+    pre === "smollm2" ||
+    (!pre && (arch === "qwen2" || arch === "qwen2moe"))
+  ) {
+    // Qwen2 / SmolLM2: contractions, optional leading non-alnum + letters, single digits, punctuation+newlines
+    return /(?:'[sStTmMdD]|'[rR][eE]|'[vV][eE]|'[lL][lL])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+/gu;
+  }
+  if (pre === "llama3" || pre === "llama-bpe" || pre === "llama-v3") {
+    return /(?:'[sStTmMdD]|'[rR][eE]|'[vV][eE]|'[lL][lL])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+/gu;
+  }
+  if (pre) {
+    return /(?:'[sStTmMdD]|'[rR][eE]|'[vV][eE]|'[lL][lL])| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+/gu;
+  }
+  return / ?[^\s]+|\s+/g;
+}
+
 /**
- * GPT-2 byte-level BPE tokenizer built directly from GGUF `tokens` and `merges`.
+ * Byte-level BPE (`Qwen2`, `SmolLM2`, `GPT-2`) and SentencePiece (`Llama`/`Phi-3.5`) tokenizer
+ * driven directly by GGUF metadata (`tokenizer.ggml.model`, `tokenizer.ggml.pre`, `scores`, `merges`).
  */
 export class GgufBpeTokenizer {
   private readonly vocabToId = new Map<string, number>();
   private readonly mergeRank = new Map<string, number>();
   private readonly specialTokens: Array<{ text: string; id: number }> = [];
+  private readonly stopTokenIds = new Set<number>();
   private readonly byteToUnicode = new Map<number, string>();
   private readonly unicodeToByte = new Map<string, number>();
+  private readonly byteTokenIds = new Map<number, string>();
+  private readonly byteTokenToByte = new Map<number, number>();
   private readonly utf8Enc = new TextEncoder();
   private readonly utf8Dec = new TextDecoder();
+  private pendingUtf8Bytes: number[] = [];
+  private readonly isSentencePiece: boolean;
+  private readonly hasDistinctScores: boolean;
+  private readonly addBosToken: boolean;
+  private readonly addSpacePrefix: boolean;
+  private readonly bosId: number;
+  private readonly preRegex: RegExp;
 
   constructor(
     private readonly tokens: string[],
     merges: string[],
-    tokenTypes: number[]
+    private readonly tokenTypes: number[],
+    private readonly meta?: GgufTokenizerMeta
   ) {
+    this.isSentencePiece = meta?.model === "llama" && merges.length === 0;
+    this.addBosToken = Boolean(meta?.addBosToken);
+    this.addSpacePrefix = meta?.addSpacePrefix ?? this.isSentencePiece;
+    this.bosId = meta?.bosId ?? 1;
+    this.preRegex = selectBpePreRegex(meta);
+
+    let firstNormalScore: number | undefined;
+    let distinct = false;
     for (let i = 0; i < tokens.length; i++) {
       const tok = tokens[i]!;
       this.vocabToId.set(tok, i);
@@ -291,8 +368,25 @@ export class GgufBpeTokenizer {
         (tok.startsWith("<|") && tok.endsWith("|>"))
       ) {
         this.specialTokens.push({ text: tok, id: i });
+        if (tok === "<|im_end|>" || tok === "<|eot_id|>" || tok === "<|end|>" || tok === "<|endoftext|>") {
+          this.stopTokenIds.add(i);
+        }
+      }
+      const byteMatch = tok.match(/^<0x([0-9A-Fa-f]{2})>$/);
+      if (byteMatch && (ttype === 6 || this.isSentencePiece)) {
+        const bVal = parseInt(byteMatch[1]!, 16);
+        this.byteTokenIds.set(bVal, tok);
+        this.byteTokenToByte.set(i, bVal);
+      }
+      if (meta?.scores && ttype === 1) {
+        const sc = meta.scores[i];
+        if (typeof sc === "number") {
+          if (firstNormalScore === undefined) firstNormalScore = sc;
+          else if (sc !== firstNormalScore) distinct = true;
+        }
       }
     }
+    this.hasDistinctScores = distinct;
     this.specialTokens.sort((a, b) => b.text.length - a.text.length);
 
     for (let i = 0; i < merges.length; i++) {
@@ -320,9 +414,75 @@ export class GgufBpeTokenizer {
     }
   }
 
+  isStopToken(id: number): boolean {
+    return this.stopTokenIds.has(id);
+  }
+
+  resetDecodeState(): void {
+    this.pendingUtf8Bytes = [];
+  }
+
+  private encodeSentencePieceChunk(chunk: string, isFirstChunk: boolean): number[] {
+    if (!chunk) return [];
+    let normalized = chunk.replace(/ /g, "\u2581");
+    if (
+      this.addSpacePrefix &&
+      isFirstChunk &&
+      !normalized.startsWith("\n") &&
+      !normalized.startsWith("\u2581")
+    ) {
+      normalized = `\u2581${normalized}`;
+    }
+
+    const syms: string[] = [];
+    for (const ch of Array.from(normalized)) {
+      const mapped = ch === "\n" && !this.vocabToId.has("\n") ? "<0x0A>" : ch;
+      if (this.vocabToId.has(mapped)) {
+        syms.push(mapped);
+      } else {
+        for (const b of this.utf8Enc.encode(ch)) {
+          const bt = this.byteTokenIds.get(b);
+          if (bt) syms.push(bt);
+        }
+      }
+    }
+
+    const scores = this.meta?.scores;
+    while (syms.length > 1) {
+      let bestScore = -Infinity;
+      let bestIdx = -1;
+      for (let i = 0; i < syms.length - 1; i++) {
+        const merged = `${syms[i]}${syms[i + 1]}`;
+        const id = this.vocabToId.get(merged);
+        if (id === undefined) continue;
+        const score =
+          this.hasDistinctScores && scores && scores[id] !== undefined
+            ? scores[id]!
+            : -id;
+        if (score > bestScore) {
+          bestScore = score;
+          bestIdx = i;
+        }
+      }
+      if (bestIdx === -1) break;
+      syms.splice(bestIdx, 2, `${syms[bestIdx]}${syms[bestIdx + 1]}`);
+    }
+
+    const ids: number[] = [];
+    for (const s of syms) {
+      const id = this.vocabToId.get(s);
+      if (id !== undefined) ids.push(id);
+    }
+    return ids;
+  }
+
   encode(text: string): number[] {
     const ids: number[] = [];
+    if (this.addBosToken) {
+      ids.push(this.bosId);
+    }
     let pos = 0;
+    let firstChunk = true;
     while (pos < text.length) {
       let matchedSpecial = false;
       for (const sp of this.specialTokens) {
@@ -330,6 +490,7 @@ export class GgufBpeTokenizer {
           ids.push(sp.id);
           pos += sp.text.length;
           matchedSpecial = true;
+          firstChunk = false;
           break;
         }
       }
@@ -343,11 +504,17 @@ export class GgufBpeTokenizer {
       const chunk = text.slice(pos, nextSpecial);
       pos = nextSpecial;
 
-      // Split on GPT-2-like word boundaries (space attached to following word)
-      const pieces = chunk.match(/ ?[^\s]+|\s+/g) ?? [chunk];
+      if (this.isSentencePiece) {
+        ids.push(...this.encodeSentencePieceChunk(chunk, firstChunk));
+        firstChunk = false;
+        continue;
+      }
+      firstChunk = false;
+
+      const pieces = chunk.match(this.preRegex) ?? [chunk];
       for (const piece of pieces) {
         const bytes = this.utf8Enc.encode(piece);
-        let syms = Array.from(bytes, (b) => this.byteToUnicode.get(b) ?? "");
+        const syms = Array.from(bytes, (b) => this.byteToUnicode.get(b) ?? "");
         while (syms.length > 1) {
           let bestRank = Infinity;
           let bestIdx = -1;
@@ -374,7 +541,31 @@ export class GgufBpeTokenizer {
   decodeToken(id: number): string {
     const raw = this.tokens[id];
     if (!raw) return "";
-    if (raw.startsWith("<|") && raw.endsWith("|>")) return "";
+    const ttype = this.tokenTypes[id] ?? 1;
+    if (ttype === 3 || ttype === 4 || (raw.startsWith("<|") && raw.endsWith("|>"))) {
+      return "";
+    }
+    if (this.isSentencePiece) {
+      const b = this.byteTokenToByte.get(id);
+      if (b !== undefined) {
+        this.pendingUtf8Bytes.push(b);
+        const lead = this.pendingUtf8Bytes[0]!;
+        const expectedLen =
+          lead < 0x80 ? 1 : (lead & 0xe0) === 0xc0 ? 2 : (lead & 0xf0) === 0xe0 ? 3 : (lead & 0xf8) === 0xf0 ? 4 : 1;
+        if (this.pendingUtf8Bytes.length >= expectedLen) {
+          const out = this.utf8Dec.decode(new Uint8Array(this.pendingUtf8Bytes));
+          this.pendingUtf8Bytes = [];
+          return out;
+        }
+        return "";
+      }
+      const prefix =
+        this.pendingUtf8Bytes.length > 0
+          ? this.utf8Dec.decode(new Uint8Array(this.pendingUtf8Bytes))
+          : "";
+      this.pendingUtf8Bytes = [];
+      return `${prefix}${raw.replace(/\u2581/g, " ")}`;
+    }
     const bytes: number[] = [];
     for (const ch of raw) {
       const b = this.unicodeToByte.get(ch);

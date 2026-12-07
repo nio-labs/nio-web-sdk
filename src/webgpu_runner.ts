@@ -804,7 +804,12 @@ export class NioWebGpuRunner implements WebGpuRunner {
 
     const parsed = await parseHeader();
     this.config = parsed.config;
-    this.tokenizer = new GgufBpeTokenizer(parsed.tokens, parsed.merges, parsed.tokenTypes);
+    this.tokenizer = new GgufBpeTokenizer(
+      parsed.tokens,
+      parsed.merges,
+      parsed.tokenTypes,
+      parsed.tokenizerMeta
+    );
 
     if (!this.pipelinesReady) {
       // Compile single-token & batched prefill shaders once per persistent GPUDevice
@@ -1617,6 +1622,7 @@ export class NioWebGpuRunner implements WebGpuRunner {
     }
 
     opts.onStage?.("Streaming on WebGPU...");
+    this.tokenizer.resetDecodeState();
     let fullText = "";
     const evaluatedIds = [...effectiveIds];
     let pos = effectiveIds.length;
@@ -1629,7 +1635,7 @@ export class NioWebGpuRunner implements WebGpuRunner {
           : stepOut.logits
             ? this.sampleToken(stepOut.logits, opts.temperature, opts.topP)
             : -1;
-      if (nextId < 0 || nextId === this.config.eosId) break;
+      if (nextId < 0 || nextId === this.config.eosId || this.tokenizer.isStopToken(nextId)) break;
       this.recentTokens.push(nextId);
       if (this.recentTokens.length > 64) {
         this.recentTokens.shift();
