@@ -1,5 +1,6 @@
 import { ORCA_PODS } from "./orca_pods.js";
 import { OWL_FOLIOS } from "./owl_folios.js";
+import { RHINO_HERD_ROLES, rhinoRoleArtifactFilename } from "./rhino.js";
 import type { ArtifactSpec, CatalogEntry } from "./types.js";
 
 const HF_BASE = "https://huggingface.co/monynith/nio-xs-models/resolve/main";
@@ -40,6 +41,20 @@ function makeOrcaFleet(
  * Default browser catalog covering Orca (`XS`, `S`, `Nano`, `Mini`, `Omni`, `Pack`),
  * Mink (`XS`, `S`, `1.5B`, `Pro 3B`), Owl (`XS`, `0.5B`), and `mink_loras`.
  */
+function makeRhinoHerd(tierId: string, mbPerRhino: number): ArtifactSpec[] {
+  const roles = ["rhino-lead", ...RHINO_HERD_ROLES];
+  return roles.map((roleId) => {
+    const filename = rhinoRoleArtifactFilename(roleId, tierId);
+    return {
+      id: filename.replace(/\.gguf$/, ""),
+      filename,
+      url: `${HF_BASE}/${filename}`,
+      sha256: "",
+      sizeBytes: mbPerRhino * 1024 * 1024,
+    };
+  });
+}
+
 export const DEFAULT_WEB_CATALOG: Omit<CatalogEntry, "installed">[] = [
   {
     id: "orca-xs",
@@ -448,6 +463,56 @@ export const DEFAULT_WEB_CATALOG: Omit<CatalogEntry, "installed">[] = [
       sha256: "",
       sizeBytes: 8 * 1024 * 1024,
     })),
+  },
+  {
+    id: "rhino",
+    name: "Herd of Rhino (2×1.7B Parallel)",
+    family: "rhino",
+    approxSizeMb: 2200,
+    recommendedRamMb: 3100,
+    webCompatible: true,
+    mobileCompatible: true,
+    preferredWebBackend: "webgpu",
+    description:
+      "13-member shared Qwen3-1.7B Herd (rhino-lead + specialist/thinking Rhino) for WebGPU, Desktop, and Mobile.",
+    artifacts: makeRhinoHerd("rhino", 1100),
+  },
+  {
+    id: "rhino-pro",
+    name: "Herd of Rhino Pro (2×1.7B Uncensored)",
+    family: "rhino",
+    approxSizeMb: 2200,
+    recommendedRamMb: 3100,
+    webCompatible: true,
+    mobileCompatible: true,
+    preferredWebBackend: "webgpu",
+    description:
+      "Shared 1.7B Herd + uncensored qa-pro / think-pro / sec-pro overrides (~0% false refusals).",
+    artifacts: makeRhinoHerd("rhino-pro", 1100),
+  },
+  {
+    id: "rhino-max",
+    name: "Herd of Rhino Max (2×4B Parallel)",
+    family: "rhino",
+    approxSizeMb: 5000,
+    recommendedRamMb: 6200,
+    webCompatible: false,
+    mobileCompatible: false,
+    preferredWebBackend: "webgpu",
+    description: "High-capacity 2×4B Qwen3-4B-2507 Herd (--max) for workstations.",
+    artifacts: makeRhinoHerd("rhino-max", 2500),
+  },
+  {
+    id: "rhino-pro-max",
+    name: "Herd of Rhino Pro Max (2×4B Uncensored)",
+    family: "rhino",
+    approxSizeMb: 5000,
+    recommendedRamMb: 6200,
+    webCompatible: false,
+    mobileCompatible: false,
+    preferredWebBackend: "webgpu",
+    description: "High-capacity 2×4B uncensored Rhino Pro Herd (--max).",
+    artifacts: makeRhinoHerd("rhino-pro-max", 2500),
   },
   {
     id: "mink_loras",

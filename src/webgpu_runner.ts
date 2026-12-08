@@ -42,6 +42,7 @@ import {
   SHADER_REPEAT_PENALTY,
   SHADER_RMSNORM,
   SHADER_RMSNORM_BATCH,
+  SHADER_RMSNORM_HEADS_INPLACE,
   SHADER_ROPE_AND_CACHE,
   SHADER_ROPE_AND_CACHE_BATCH,
   SHADER_SWIGLU,
@@ -152,6 +153,8 @@ interface LayerBindings {
   qBiasBg?: GpuBindGroupLike;
   kBiasBg?: GpuBindGroupLike;
   vBiasBg?: GpuBindGroupLike;
+  qNormBg?: GpuBindGroupLike;
+  kNormBg?: GpuBindGroupLike;
   ropeBg: GpuBindGroupLike;
   attBg: GpuBindGroupLike;
   oMatvec: MatvecBinding;
@@ -174,6 +177,8 @@ interface LayerBindings {
   qBatchBiasBg?: GpuBindGroupLike;
   kBatchBiasBg?: GpuBindGroupLike;
   vBatchBiasBg?: GpuBindGroupLike;
+  qBatchNormBg?: GpuBindGroupLike;
+  kBatchNormBg?: GpuBindGroupLike;
   batchRopeBg?: GpuBindGroupLike;
   batchAttBg?: GpuBindGroupLike;
   oBatch?: BatchMatmulBinding;
@@ -390,6 +395,7 @@ export class NioWebGpuRunner implements WebGpuRunner {
   private pArgmax2!: GpuComputePipelineLike;
 
   private pRmsNormBatch!: GpuComputePipelineLike;
+  private pRmsNormHeads!: GpuComputePipelineLike;
   private pAddVecBatch!: GpuComputePipelineLike;
   private pBiasAddBatch!: GpuComputePipelineLike;
   private pSwigluBatch!: GpuComputePipelineLike;
@@ -838,6 +844,7 @@ export class NioWebGpuRunner implements WebGpuRunner {
       this.pArgmax2 = this.makePipeline(SHADER_ARGMAX_STAGE2);
 
       this.pRmsNormBatch = this.makePipeline(SHADER_RMSNORM_BATCH);
+      this.pRmsNormHeads = this.makePipeline(SHADER_RMSNORM_HEADS_INPLACE);
       this.pAddVecBatch = this.makePipeline(SHADER_ADD_VEC_BATCH);
       this.pBiasAddBatch = this.makePipeline(SHADER_BIAS_ADD_BATCH);
       this.pSwigluBatch = this.makePipeline(SHADER_SWIGLU_BATCH);
@@ -897,6 +904,11 @@ export class NioWebGpuRunner implements WebGpuRunner {
     new DataView(rmsUniformData).setUint32(0, cfg.dim, true);
     new DataView(rmsUniformData).setFloat32(4, cfg.rmsEps, true);
     const rmsUniformBuf = this.createBuf(8, GPU_USAGE_UNIFORM | GPU_USAGE_COPY_DST, new Uint8Array(rmsUniformData));
+
+    const headNormUniformData = new ArrayBuffer(8);
+    new DataView(headNormUniformData).setUint32(0, cfg.headDim, true);
+    new DataView(headNormUniformData).setFloat32(4, cfg.rmsEps, true);
+    const headNormUniformBuf = this.createBuf(8, GPU_USAGE_UNIFORM | GPU_USAGE_COPY_DST, new Uint8Array(headNormUniformData));
 
     const dimUniformBuf = this.makeUniformU32([cfg.dim]);
     const hiddenUniformBuf = this.makeUniformU32([cfg.hiddenDim]);
@@ -1033,6 +1045,19 @@ export class NioWebGpuRunner implements WebGpuRunner {
         });
       };
 
+      const makeHeadNormBg = (name: string, target: GpuBufferLike) => {
+        const t = uploaded.get(name);
+        if (!t) return undefined;
+        return this.device!.createBindGroup({
+          layout: this.pRmsNormHeads.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: headNormUniformBuf } },
+            { binding: 1, resource: { buffer: target } },
+            { binding: 2, resource: { buffer: t.buffer } },
+          ],
+        });
+      };
+
       const batchAttnNormBg = this.device.createBindGroup({
         layout: this.pRmsNormBatch.getBindGroupLayout(0),
         entries: [
@@ -1089,6 +1114,8 @@ export class NioWebGpuRunner implements WebGpuRunner {
         qBiasBg: makeBiasBg(`${p}.attn_q.bias`, this.qBuf, qBiasUniformBuf),
         kBiasBg: makeBiasBg(`${p}.attn_k.bias`, this.kBuf, kvBiasUniformBuf),
         vBiasBg: makeBiasBg(`${p}.attn_v.bias`, this.vBuf, kvBiasUniformBuf),
+        qNormBg: makeHeadNormBg(`${p}.attn_q_norm.weight`, this.qBuf),
+        kNormBg: makeHeadNormBg(`${p}.attn_k_norm.weight`, this.kBuf),
         ropeBg,
         attBg,
         oMatvec: this.bindMatvec(req(`${p}.attn_output.weight`), this.xb2Buf, this.xbBuf),
@@ -1103,6 +1130,8 @@ export class NioWebGpuRunner implements WebGpuRunner {
         qBatchBiasBg: makeBatchBiasBg(`${p}.attn_q.bias`, this.qBatchBuf, this.qBiasBatchUniformBuf),
         kBatchBiasBg: makeBatchBiasBg(`${p}.attn_k.bias`, this.kBatchBuf, this.kvBiasBatchUniformBuf),
         vBatchBiasBg: makeBatchBiasBg(`${p}.attn_v.bias`, this.vBatchBuf, this.kvBiasBatchUniformBuf),
+        qBatchNormBg: makeHeadNormBg(`${p}.attn_q_norm.weight`, this.qBatchBuf),
+        kBatchNormBg: makeHeadNormBg(`${p}.attn_k_norm.weight`, this.kBatchBuf),
         batchRopeBg,
         batchAttBg,
         oBatch,
@@ -1190,7 +1219,12 @@ export class NioWebGpuRunner implements WebGpuRunner {
     dev.queue.writeBuffer(this.xBuf, 0, this.embRowTmp);
 
     const isNeox =
-      cfg.arch === "qwen2" || cfg.arch === "qwen2moe" || cfg.arch === "gemma" || cfg.arch === "phi3"
+      cfg.arch === "qwen2" ||
+      cfg.arch === "qwen2moe" ||
+      cfg.arch === "qwen3" ||
+      cfg.arch === "qwen3moe" ||
+      cfg.arch === "gemma" ||
+      cfg.arch === "phi3"
         ? 1
         : 0;
     this.ropeTmpView.setUint32(0, cfg.nHeads, true);
@@ -1261,6 +1295,16 @@ export class NioWebGpuRunner implements WebGpuRunner {
         pass.setPipeline(this.pAddVec);
         pass.setBindGroup(0, lb.vBiasBg);
         pass.dispatchWorkgroups(kvWg);
+      }
+      if (lb.qNormBg) {
+        pass.setPipeline(this.pRmsNormHeads);
+        pass.setBindGroup(0, lb.qNormBg);
+        pass.dispatchWorkgroups(cfg.nHeads);
+      }
+      if (lb.kNormBg) {
+        pass.setPipeline(this.pRmsNormHeads);
+        pass.setBindGroup(0, lb.kNormBg);
+        pass.dispatchWorkgroups(cfg.nKvHeads);
       }
 
       pass.setPipeline(this.pRope);
@@ -1434,7 +1478,12 @@ export class NioWebGpuRunner implements WebGpuRunner {
     dev.queue.writeBuffer(this.kvBiasBatchUniformBuf, 0, new Uint32Array([kvDim, batchLen]));
 
     const isNeox =
-      cfg.arch === "qwen2" || cfg.arch === "qwen2moe" || cfg.arch === "gemma" || cfg.arch === "phi3"
+      cfg.arch === "qwen2" ||
+      cfg.arch === "qwen2moe" ||
+      cfg.arch === "qwen3" ||
+      cfg.arch === "qwen3moe" ||
+      cfg.arch === "gemma" ||
+      cfg.arch === "phi3"
         ? 1
         : 0;
     const ropeBuf = new ArrayBuffer(32);
@@ -1517,6 +1566,16 @@ export class NioWebGpuRunner implements WebGpuRunner {
         pass.setPipeline(this.pBiasAddBatch);
         pass.setBindGroup(0, lb.vBatchBiasBg);
         pass.dispatchWorkgroups(kvWg, batchLen);
+      }
+      if (lb.qBatchNormBg) {
+        pass.setPipeline(this.pRmsNormHeads);
+        pass.setBindGroup(0, lb.qBatchNormBg);
+        pass.dispatchWorkgroups(batchLen * cfg.nHeads);
+      }
+      if (lb.kBatchNormBg) {
+        pass.setPipeline(this.pRmsNormHeads);
+        pass.setBindGroup(0, lb.kBatchNormBg);
+        pass.dispatchWorkgroups(batchLen * cfg.nKvHeads);
       }
 
       pass.setPipeline(this.pRopeBatch);

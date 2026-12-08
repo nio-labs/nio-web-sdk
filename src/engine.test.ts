@@ -4,6 +4,7 @@ import { NioWebEngine } from "./engine.js";
 import { GgufBpeTokenizer, parseGguf } from "./gguf_parser.js";
 import { parseAnyLora } from "./lora.js";
 import { ORCA_PODS, parseLeadRoute, podArtifactFilename } from "./orca_pods.js";
+import { parseRhinoRoute, rhinoRoleArtifactFilename } from "./rhino.js";
 import { MemoryStorage, fetchWithProgressAndVerify, sha256Hex } from "./storage.js";
 import { recommendedWasmThreads, WebGpuBackend, type WllamaLike } from "./backends.js";
 
@@ -627,4 +628,17 @@ test("GgufBpeTokenizer supports SentencePiece (model='llama', Phi-3.5 scores & b
   assert.equal(parsed.tokenizerMeta?.model, "gpt2");
   assert.equal(parsed.tokenizerMeta?.pre, "smollm");
   assert.equal(parsed.tokenizerMeta?.arch, "llama");
+});
+
+test("Herd of Rhino catalog tiers, Pro override filenames, and routing", async () => {
+  const engine = new NioWebEngine({ storage: new MemoryStorage() });
+  const cat = await engine.catalog();
+  for (const id of ["rhino", "rhino-pro", "rhino-max", "rhino-pro-max"]) {
+    assert.ok(cat.some((c) => c.id === id), `missing Rhino catalog tier ${id}`);
+  }
+  assert.equal(parseRhinoRoute("rhino-code"), "rhino-code");
+  assert.equal(parseRhinoRoute("Route: sys\n"), "rhino-sys");
+  assert.equal(parseRhinoRoute("unknown"), "rhino-think");
+  assert.equal(rhinoRoleArtifactFilename("rhino-sec", "rhino-pro"), "rhino-sec-pro-1.7b-q4_k_m.gguf");
+  assert.equal(rhinoRoleArtifactFilename("rhino-code", "rhino-pro-max"), "rhino-code-4b-q4_k_m.gguf");
 });

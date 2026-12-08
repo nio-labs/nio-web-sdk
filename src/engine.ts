@@ -19,6 +19,12 @@ import {
 } from "./orca_pods.js";
 import { owlFolioSystemPrompt, parseOwlFolio, routeOwlFolio } from "./owl_folios.js";
 import {
+  parseRhinoRoute,
+  rhinoLeadSystemPrompt,
+  rhinoRoleArtifactFilename,
+  systemPromptForRhino,
+} from "./rhino.js";
+import {
   createWebStorage,
   pullArtifactToStorage,
   type WebStorageBackend,
@@ -406,6 +412,83 @@ export class NioWebEngine implements NioEngine {
             webCtx = `[Live Web Search Results]\n- ${snippet}\n\n`;
           }
         }
+      }
+    }
+    if (this.loadedModel.tierId.startsWith("rhino")) {
+      const caps = await detectBrowserCapabilities();
+      const cores = typeof navigator !== "undefined" ? navigator.hardwareConcurrency || 4 : 4;
+      const threads =
+        caps.crossOriginIsolated && caps.sharedArrayBuffer ? Math.min(cores, 8) : 1;
+
+      if (useWeb && (/^(what|why|how|when|where|who)\b/i.test(prompt.trim()) || prompt.trim().endsWith("?"))) {
+        opts?.onStage?.("Scouting web...");
+        const snippet = await fetchBrowserWebGrounding(prompt);
+        if (snippet) {
+          webCtx = `[Live Web Search Results]\n- ${snippet}\n\n`;
+        }
+      }
+
+      let role =
+        opts?.pod && opts.pod !== "auto" ? parseRhinoRoute(opts.pod) : undefined;
+      if (!role) {
+        if (this.activeLoadedArtifact !== this.loadedModel.primaryArtifact) {
+          const leadBytes = await this.storage.get(this.loadedModel.primaryArtifact);
+          if (leadBytes) {
+            opts?.onStage?.("Loading Rhino Lead...");
+            await this.activeBackend.load({
+              modelId: this.loadedModel.tierId,
+              modelBytes: leadBytes,
+              threads,
+            });
+            this.activeLoadedArtifact = this.loadedModel.primaryArtifact;
+          }
+        }
+        opts?.onStage?.("Routing Herd of Rhino...");
+        const routePrompt = `<|im_start|>system\n${rhinoLeadSystemPrompt()}<|im_end|>\n<|im_start|>user\n${prompt}<|im_end|>\n<|im_start|>assistant\n`;
+        let rawRoute = "";
+        try {
+          await this.activeBackend.generateStream(
+            routePrompt,
+            { maxTokens: 16, temperature: 0.0, topP: 0.9, signal: opts?.signal },
+            (t) => {
+              rawRoute += t;
+            }
+          );
+        } catch {
+          // Fallback to rhino-think
+        }
+        role = parseRhinoRoute(rawRoute);
+      }
+
+      routedPod = role;
+      systemPrompt = systemPromptForRhino(role);
+      const roleFile = rhinoRoleArtifactFilename(role, this.loadedModel.tierId);
+      let roleBytes = await this.storage.get(roleFile);
+      if (!roleBytes) {
+        const tierDef = this.catalogDefs.find((c) => c.id === this.loadedModel?.tierId);
+        const roleArt = tierDef?.artifacts.find((a) => a.filename === roleFile);
+        if (roleArt?.url) {
+          try {
+            opts?.onStage?.(`Pulling ${role}...`);
+            const fetched = await fetchWithProgressAndVerify(roleArt.id, roleArt.url, roleArt.sha256);
+            await this.storage.put(roleFile, fetched);
+            roleBytes = fetched;
+          } catch {
+            // Fallback to secondary rhino-think if available
+          }
+        }
+      }
+      if (!roleBytes && this.loadedModel.secondaryArtifact) {
+        roleBytes = await this.storage.get(this.loadedModel.secondaryArtifact);
+      }
+      if (roleBytes && roleFile !== this.activeLoadedArtifact) {
+        opts?.onStage?.(`Switching to ${role}...`);
+        await this.activeBackend.load({
+          modelId: `${this.loadedModel.tierId}:${role}`,
+          modelBytes: roleBytes,
+          threads,
+        });
+        this.activeLoadedArtifact = roleFile;
       }
     }
     if (this.loadedModel.tierId.startsWith("orca-")) {

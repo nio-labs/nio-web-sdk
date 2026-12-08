@@ -8,5 +8,6 @@ export * from "./gguf_parser.js";
 export * from "./lora.js";
 export * from "./orca_pods.js";
 export * from "./owl_folios.js";
+export * from "./rhino.js";
 export * from "./webgpu_shaders.js";
 export * from "./webgpu_runner.js";

@@ -960,6 +960,44 @@ fn main(@builtin(workgroup_id) wg_id: vec3<u32>, @builtin(local_invocation_id) l
 }
 `;
 
+export const SHADER_RMSNORM_HEADS_INPLACE = /* wgsl */ `
+struct HeadNormParams { head_dim: u32, eps: f32 }
+@group(0) @binding(0) var<uniform> params: HeadNormParams;
+@group(0) @binding(1) var<storage, read_write> buf: array<f32>;
+@group(0) @binding(2) var<storage, read> weight: array<f32>;
+var<workgroup> partial_sq: array<f32, 64>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wg_id: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let tid = lid.x;
+    let base = wg_id.x * params.head_dim;
+    var sq: f32 = 0.0;
+    var i = tid;
+    loop {
+        if (i >= params.head_dim) { break; }
+        let v = buf[base + i];
+        sq += v * v;
+        i += 64u;
+    }
+    partial_sq[tid] = sq;
+    workgroupBarrier();
+    var stride = 32u;
+    loop {
+        if (stride == 0u) { break; }
+        if (tid < stride) { partial_sq[tid] += partial_sq[tid + stride]; }
+        workgroupBarrier();
+        stride = stride >> 1u;
+    }
+    let rms_inv = inverseSqrt(partial_sq[0] / f32(params.head_dim) + params.eps);
+    i = tid;
+    loop {
+        if (i >= params.head_dim) { break; }
+        buf[base + i] = buf[base + i] * rms_inv * weight[i];
+        i += 64u;
+    }
+}
+`;
+
 export const SHADER_ADD_VEC_BATCH = /* wgsl */ `
 struct Params { total_elems: u32 }
 @group(0) @binding(0) var<uniform> params: Params;

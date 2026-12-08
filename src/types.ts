@@ -5,7 +5,7 @@
 
 export type DevicePref = "auto" | "gpu" | "cpu";
 export type WebBackendKind = "webgpu" | "wasm-simd";
-export type ModelFamily = "orca" | "mink" | "owl" | "companion" | "lora_bundle";
+export type ModelFamily = "orca" | "mink" | "owl" | "rhino" | "companion" | "lora_bundle";
 
 export interface ArtifactSpec {
   id: string;
