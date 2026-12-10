@@ -640,5 +640,6 @@ test("Herd of Rhino catalog tiers, Pro override filenames, and routing", async (
   assert.equal(parseRhinoRoute("Route: sys\n"), "rhino-sys");
   assert.equal(parseRhinoRoute("unknown"), "rhino-think");
   assert.equal(rhinoRoleArtifactFilename("rhino-sec", "rhino-pro"), "rhino-sec-pro-1.7b-q4_k_m.gguf");
-  assert.equal(rhinoRoleArtifactFilename("rhino-code", "rhino-pro-max"), "rhino-code-4b-q4_k_m.gguf");
+  assert.equal(rhinoRoleArtifactFilename("rhino-think", "rhino-pro-max"), "rhino-think-pro-4b-q4_k_m.gguf");
+  assert.equal(rhinoRoleArtifactFilename("rhino-code", "rhino-pro-max"), "rhino-code-1.7b-q4_k_m.gguf");
 });

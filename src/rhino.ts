@@ -23,13 +23,18 @@ export function rhinoRoleArtifactFilename(
   roleId: string,
   tierId: string
 ): string {
+  const isFlash = tierId.endsWith("-flash");
   const isPro = tierId.includes("pro");
   const isMax = tierId.includes("max");
+  if (isFlash && roleId === "rhino-lead") {
+    return "rhino-lead-0.6b-q4_k_m.gguf";
+  }
   const effective =
     isPro && (roleId === "rhino-qa" || roleId === "rhino-think" || roleId === "rhino-sec")
       ? `${roleId}-pro`
       : roleId;
-  const sizeTag = isMax ? "4b" : "1.7b";
+  const sizeTag =
+    isMax && (roleId === "rhino-lead" || roleId === "rhino-think") ? "4b" : "1.7b";
   return `${effective}-${sizeTag}-q4_k_m.gguf`;
 }
 

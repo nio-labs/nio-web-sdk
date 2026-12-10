@@ -43,14 +43,22 @@ function makeOrcaFleet(
  */
 function makeRhinoHerd(tierId: string, mbPerRhino: number): ArtifactSpec[] {
   const roles = ["rhino-lead", ...RHINO_HERD_ROLES];
+  const isFlash = tierId.endsWith("-flash");
+  const isMax = tierId.includes("max");
   return roles.map((roleId) => {
     const filename = rhinoRoleArtifactFilename(roleId, tierId);
+    const sizeMb =
+      isFlash && roleId === "rhino-lead"
+        ? 397
+        : isMax && (roleId === "rhino-lead" || roleId === "rhino-think")
+          ? mbPerRhino
+          : 1100;
     return {
       id: filename.replace(/\.gguf$/, ""),
       filename,
       url: `${HF_BASE}/${filename}`,
       sha256: "",
-      sizeBytes: mbPerRhino * 1024 * 1024,
+      sizeBytes: sizeMb * 1024 * 1024,
     };
   });
 }
@@ -463,6 +471,32 @@ export const DEFAULT_WEB_CATALOG: Omit<CatalogEntry, "installed">[] = [
       sha256: "",
       sizeBytes: 8 * 1024 * 1024,
     })),
+  },
+  {
+    id: "rhino-flash",
+    name: "Herd of Rhino Flash (0.6B Lead + 1.7B)",
+    family: "rhino",
+    approxSizeMb: 1500,
+    recommendedRamMb: 2400,
+    webCompatible: true,
+    mobileCompatible: true,
+    preferredWebBackend: "webgpu",
+    description:
+      "Fast 0.6B Rhino Lead router + 1.7B specialist/thinking Rhino Herd for low-TTFT WebGPU, Desktop, and Mobile.",
+    artifacts: makeRhinoHerd("rhino-flash", 1100),
+  },
+  {
+    id: "rhino-pro-flash",
+    name: "Herd of Rhino Pro Flash (0.6B Lead + 1.7B Uncensored)",
+    family: "rhino",
+    approxSizeMb: 1500,
+    recommendedRamMb: 2400,
+    webCompatible: true,
+    mobileCompatible: true,
+    preferredWebBackend: "webgpu",
+    description:
+      "Fast 0.6B Rhino Lead router + uncensored 1.7B qa-pro / think-pro / sec-pro overrides (~0% false refusals).",
+    artifacts: makeRhinoHerd("rhino-pro-flash", 1100),
   },
   {
     id: "rhino",
