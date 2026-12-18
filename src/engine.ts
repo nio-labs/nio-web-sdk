@@ -26,6 +26,7 @@ import {
 } from "./rhino.js";
 import {
   createWebStorage,
+  fetchWithProgressAndVerify,
   pullArtifactToStorage,
   type WebStorageBackend,
 } from "./storage.js";
