@@ -38,7 +38,20 @@ fn read_u32_unaligned(buf: ptr<storage, array<u32>, read>, byte_idx: u32) -> u32
 }
 
 fn read_f16(buf: ptr<storage, array<u32>, read>, byte_idx: u32) -> f32 {
-    return unpack2x16float(read_u16(buf, byte_idx)).x;
+    // Software IEEE-754 f16 -> f32 so subnormal Q6_K/Q4_K scales (e.g. Qwen2.5-1.5B
+    // token_embd/attn_v/ffn_down) are never flushed to zero by D3D12/Metal/Vulkan FTZ.
+    let h = read_u16(buf, byte_idx);
+    let sign_mask = (h & 0x8000u) << 16u;
+    let exp = (h >> 10u) & 0x1Fu;
+    let mant = h & 0x3FFu;
+    if (exp == 0u) {
+        let mag = f32(mant) * 5.960464477539063e-8; // mant * 2^-24 (normal f32)
+        return select(mag, -mag, sign_mask != 0u);
+    }
+    if (exp == 31u) {
+        return bitcast<f32>(sign_mask | 0x7F800000u | (mant << 13u));
+    }
+    return bitcast<f32>(sign_mask | ((exp + 112u) << 23u) | (mant << 13u));
 }
 `;
 
