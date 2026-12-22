@@ -59,6 +59,8 @@ export interface GenerateOpts {
   maxTokens?: number;
   temperature?: number;
   topP?: number;
+  /** Repetition penalty over the last 64 tokens. Default 1.15 (chat). Use 1.0 to disable for structured output such as JSON. */
+  repeatPenalty?: number;
   think?: boolean;
   verify?: boolean;
   retries?: number;

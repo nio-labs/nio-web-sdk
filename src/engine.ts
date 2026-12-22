@@ -335,6 +335,7 @@ export class NioWebEngine implements NioEngine {
       maxTokens: opts?.maxTokens ?? 512,
       temperature: opts?.temperature ?? 0.2,
       topP: opts?.topP ?? 0.9,
+      repeatPenalty: opts?.repeatPenalty,
       verify: opts?.verify ?? false,
       useMemory: opts?.useMemory ?? true,
     };
@@ -628,6 +629,7 @@ export class NioWebEngine implements NioEngine {
         maxTokens: effectiveOpts.maxTokens,
         temperature: effectiveOpts.temperature,
         topP: effectiveOpts.topP,
+        repeatPenalty: effectiveOpts.repeatPenalty,
         signal: opts?.signal,
         onStage: opts?.onStage,
       },
@@ -669,6 +671,7 @@ export class NioWebEngine implements NioEngine {
               maxTokens: effectiveOpts.maxTokens,
               temperature: 0.0,
               topP: effectiveOpts.topP,
+        repeatPenalty: effectiveOpts.repeatPenalty,
               signal: opts?.signal,
             },
             onToken

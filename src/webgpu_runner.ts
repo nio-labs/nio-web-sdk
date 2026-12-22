@@ -352,6 +352,7 @@ export class NioWebGpuRunner implements WebGpuRunner {
   private repUniformBuf!: GpuBufferLike;
   private repIdsBuf!: GpuBufferLike;
   private recentTokens: number[] = [];
+  private repeatPenalty = 1.15;
   private cachedTokens: number[] = [];
 
   private ropeUniformBuf!: GpuBufferLike;
@@ -1361,12 +1362,12 @@ export class NioWebGpuRunner implements WebGpuRunner {
       pass.setBindGroup(0, this.lmHead.bg);
       pass.dispatchWorkgroups(Math.min(this.lmHead.wgCount, 65535), Math.ceil(this.lmHead.wgCount / 65535));
 
-      if (this.recentTokens.length > 0) {
+      if (this.recentTokens.length > 0 && this.repeatPenalty > 1.0) {
         // Deduplicate so concurrent GPU threads in pRepeat never race on the same logit index
         const uniqueRecent = Array.from(new Set(this.recentTokens));
         const repU = new ArrayBuffer(8);
         new DataView(repU).setUint32(0, uniqueRecent.length, true);
-        new DataView(repU).setFloat32(4, 1.15, true);
+        new DataView(repU).setFloat32(4, this.repeatPenalty, true);
         dev.queue.writeBuffer(this.repUniformBuf, 0, new Uint8Array(repU));
         dev.queue.writeBuffer(this.repIdsBuf, 0, new Uint32Array(uniqueRecent));
         pass.setPipeline(this.pRepeat);
@@ -1645,6 +1646,7 @@ export class NioWebGpuRunner implements WebGpuRunner {
   async generateStream(
     prompt: string,
     opts: Required<Pick<GenerateOpts, "maxTokens" | "temperature" | "topP">> & {
+      repeatPenalty?: number;
       signal?: AbortSignal;
       onStage?: (stage: string) => void;
     },
@@ -1656,6 +1658,7 @@ export class NioWebGpuRunner implements WebGpuRunner {
 
     opts.onStage?.("Evaluating prompt on WebGPU...");
     this.recentTokens = [];
+    this.repeatPenalty = opts.repeatPenalty ?? 1.15;
     const promptIds = this.tokenizer.encode(prompt);
     const maxPrompt = Math.min(promptIds.length, MAX_CTX - 16);
     const effectiveIds = promptIds.slice(0, maxPrompt);

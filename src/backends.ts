@@ -20,6 +20,7 @@ export interface WebInferenceBackend {
   generateStream(
     prompt: string,
     opts: Required<Pick<GenerateOpts, "maxTokens" | "temperature" | "topP">> & {
+      repeatPenalty?: number;
       signal?: AbortSignal;
       onStage?: (stage: string) => void;
     },
@@ -106,6 +107,7 @@ export class WasmSimdBackend implements WebInferenceBackend {
   async generateStream(
     prompt: string,
     opts: Required<Pick<GenerateOpts, "maxTokens" | "temperature" | "topP">> & {
+      repeatPenalty?: number;
       signal?: AbortSignal;
       onStage?: (stage: string) => void;
     },
@@ -130,7 +132,7 @@ export class WasmSimdBackend implements WebInferenceBackend {
         sampling: {
           temp: opts.temperature,
           top_p: opts.topP,
-          penalty_repeat: 1.12,
+          penalty_repeat: opts.repeatPenalty ?? 1.12,
           penalty_last_n: 64,
         },
         onNewToken: (_token, piece, currentText) => {
@@ -187,6 +189,7 @@ export interface WebGpuRunner {
   generateStream(
     prompt: string,
     opts: Required<Pick<GenerateOpts, "maxTokens" | "temperature" | "topP">> & {
+      repeatPenalty?: number;
       signal?: AbortSignal;
       onStage?: (stage: string) => void;
     },
@@ -256,6 +259,7 @@ export class WebGpuBackend implements WebInferenceBackend {
   async generateStream(
     prompt: string,
     opts: Required<Pick<GenerateOpts, "maxTokens" | "temperature" | "topP">> & {
+      repeatPenalty?: number;
       signal?: AbortSignal;
       onStage?: (stage: string) => void;
     },
