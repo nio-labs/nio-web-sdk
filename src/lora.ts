@@ -290,8 +290,16 @@ export async function parseAnyLora(bytes: Uint8Array, defaultAlpha = 16.0): Prom
   if (bytes.byteLength >= 4 && bytes[0] === 0x47 && bytes[1] === 0x47 && bytes[2] === 0x55 && bytes[3] === 0x46) {
     return parseGgufLora(bytes, defaultAlpha);
   }
-  if (bytes.byteLength >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) {
-    const tar = await gunzipBytes(bytes);
+  const isGzip = bytes.byteLength >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
+  const isTar =
+    bytes.byteLength >= 262 &&
+    bytes[257] === 0x75 && // 'u'
+    bytes[258] === 0x73 && // 's'
+    bytes[259] === 0x74 && // 't'
+    bytes[260] === 0x61 && // 'a'
+    bytes[261] === 0x72;   // 'r'
+  if (isGzip || isTar) {
+    const tar = isGzip ? await gunzipBytes(bytes) : bytes;
     const files = extractTarEntries(tar);
     let stBytes: Uint8Array | undefined;
     let cfgBytes: Uint8Array | undefined;
@@ -300,7 +308,7 @@ export async function parseAnyLora(bytes: Uint8Array, defaultAlpha = 16.0): Prom
       else if (name.endsWith("adapter_config.json")) cfgBytes = content;
     }
     if (!stBytes) {
-      throw new Error("No adapter_model.safetensors found inside .tar.gz LoRA archive");
+      throw new Error("No adapter_model.safetensors found inside LoRA tar archive");
     }
     return parsePeftSafetensorsLora(stBytes, cfgBytes, defaultAlpha);
   }
