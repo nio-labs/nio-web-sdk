@@ -1408,22 +1408,29 @@ export class NioWebGpuRunner implements WebGpuRunner {
 
   private sampleToken(logits: Float32Array, temperature: number, topP: number): number {
     if (temperature <= 0.05) {
-      let bestId = 0;
-      let bestVal = logits[0] ?? -Infinity;
-      for (let i = 1; i < logits.length; i++) {
-        if (logits[i]! > bestVal) {
-          bestVal = logits[i]!;
+      let bestId = -1;
+      let bestVal = -Infinity;
+      for (let i = 0; i < logits.length; i++) {
+        const v = logits[i]!;
+        if (Number.isFinite(v) && v > bestVal) {
+          bestVal = v;
           bestId = i;
         }
+      }
+      if (bestId < 0) {
+        throw new Error(
+          `NioWebGpuRunner: forward pass produced non-finite logits (len=${logits.length}); fall back to wasm-simd`
+        );
       }
       return bestId;
     }
 
-    // Top-k=40 + Top-p nucleus sampling
+    // Top-k=40 + Top-p nucleus sampling (skip non-finite logits so NaN never collapses to token 0)
     const k = Math.min(40, logits.length);
     const top: Array<{ id: number; val: number }> = [];
     for (let i = 0; i < logits.length; i++) {
       const v = logits[i]! / temperature;
+      if (!Number.isFinite(v)) continue;
       if (top.length < k) {
         top.push({ id: i, val: v });
         if (top.length === k) top.sort((a, b) => b.val - a.val);
@@ -1432,6 +1439,11 @@ export class NioWebGpuRunner implements WebGpuRunner {
         top.sort((a, b) => b.val - a.val);
       }
     }
+    if (top.length === 0) {
+      throw new Error(
+        `NioWebGpuRunner: forward pass produced non-finite logits (len=${logits.length}); fall back to wasm-simd`
+      );
+    }
     const maxV = top[0]!.val;
     let sum = 0;
     const probs = top.map((t) => {
@@ -1439,6 +1451,9 @@ export class NioWebGpuRunner implements WebGpuRunner {
       sum += p;
       return { id: t.id, p };
     });
+    if (!Number.isFinite(sum) || sum <= 0) {
+      return top[0]!.id;
+    }
     let cum = 0;
     const r = Math.random() * Math.min(topP, 1.0);
     for (const item of probs) {
