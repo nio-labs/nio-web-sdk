@@ -882,6 +882,7 @@ fn main(@builtin(workgroup_id) wg_id: vec3<u32>, @builtin(local_invocation_id) l
         stride = stride >> 1u;
     }
     let global_max = reduce_buf[0];
+    workgroupBarrier();
 
     var exp_sum: f32 = 0.0;
     t = tid;
@@ -902,6 +903,7 @@ fn main(@builtin(workgroup_id) wg_id: vec3<u32>, @builtin(local_invocation_id) l
         stride = stride >> 1u;
     }
     let inv_sum = 1.0 / max(reduce_buf[0], 1e-12);
+    workgroupBarrier();
 
     var d = tid;
     loop {
@@ -1167,6 +1169,7 @@ fn main(@builtin(workgroup_id) wg_id: vec3<u32>, @builtin(local_invocation_id) l
         stride = stride >> 1u;
     }
     let global_max = reduce_buf[0];
+    workgroupBarrier();
 
     var exp_sum: f32 = 0.0;
     t = tid;
@@ -1187,6 +1190,7 @@ fn main(@builtin(workgroup_id) wg_id: vec3<u32>, @builtin(local_invocation_id) l
         stride = stride >> 1u;
     }
     let inv_sum = 1.0 / max(reduce_buf[0], 1e-12);
+    workgroupBarrier();
 
     var d = tid;
     loop {
