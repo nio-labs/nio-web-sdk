@@ -70,6 +70,7 @@ export interface GenerateOpts {
   noScout?: boolean;
   useWeb?: boolean;
   useMemory?: boolean;
+  systemPrompt?: string;
   verbose?: boolean;
   lora?: string;
   history?: ChatTurn[];

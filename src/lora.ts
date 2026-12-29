@@ -314,3 +314,126 @@ export async function parseAnyLora(bytes: Uint8Array, defaultAlpha = 16.0): Prom
   }
   return parsePeftSafetensorsLora(bytes, undefined, defaultAlpha);
 }
+
+/**
+ * Serializes a `ParsedLoraAdapter` into a standard `llama.cpp` / `wllama` GGUF LoRA binary.
+ */
+export function serializeParsedLoraToGguf(
+  parsed: ParsedLoraAdapter,
+  arch = "qwen2"
+): Uint8Array {
+  const enc = new TextEncoder();
+  const GGUF_TYPE_FLOAT32 = 6;
+  const GGUF_TYPE_STRING = 8;
+  const ALIGNMENT = 32;
+
+  const chunks: Uint8Array[] = [];
+  let byteLen = 0;
+  const push = (u8: Uint8Array) => {
+    chunks.push(u8);
+    byteLen += u8.byteLength;
+  };
+  const pushU32 = (v: number) => {
+    const b = new Uint8Array(4);
+    new DataView(b.buffer).setUint32(0, v >>> 0, true);
+    push(b);
+  };
+  const pushU64 = (v: number) => {
+    const b = new Uint8Array(8);
+    new DataView(b.buffer).setBigUint64(0, BigInt(v), true);
+    push(b);
+  };
+  const pushF32 = (v: number) => {
+    const b = new Uint8Array(4);
+    new DataView(b.buffer).setFloat32(0, v, true);
+    push(b);
+  };
+  const pushStr = (s: string) => {
+    const b = enc.encode(s);
+    pushU64(b.byteLength);
+    push(b);
+  };
+  const padAlign = () => {
+    const rem = byteLen % ALIGNMENT;
+    if (rem !== 0) push(new Uint8Array(ALIGNMENT - rem));
+  };
+
+  // Header
+  push(new Uint8Array([0x47, 0x47, 0x55, 0x46])); // "GGUF"
+  pushU32(3); // version
+  pushU64(parsed.pairs.size * 2);
+  pushU64(4); // metadata kv count
+
+  // Metadata
+  pushStr("general.architecture");
+  pushU32(GGUF_TYPE_STRING);
+  pushStr(arch);
+
+  pushStr("general.type");
+  pushU32(GGUF_TYPE_STRING);
+  pushStr("adapter");
+
+  pushStr("adapter.type");
+  pushU32(GGUF_TYPE_STRING);
+  pushStr("lora");
+
+  pushStr("adapter.lora.alpha");
+  pushU32(GGUF_TYPE_FLOAT32);
+  pushF32(parsed.alpha);
+
+  // Tensor descriptors
+  let dataOffset = 0;
+  const tensorPayloads: Uint8Array[] = [];
+  for (const [targetTensor, pair] of parsed.pairs.entries()) {
+    const aBytes = new Uint8Array(pair.aF32.buffer, pair.aF32.byteOffset, pair.aF32.byteLength);
+    const bBytes = new Uint8Array(pair.bF32.buffer, pair.bF32.byteOffset, pair.bF32.byteLength);
+
+    pushStr(`${targetTensor}.lora_a`);
+    pushU32(2);
+    pushU64(pair.inDim);
+    pushU64(pair.rank);
+    pushU32(GGML_TYPE_F32);
+    pushU64(dataOffset);
+    tensorPayloads.push(aBytes);
+    dataOffset += Math.ceil(aBytes.byteLength / ALIGNMENT) * ALIGNMENT;
+
+    pushStr(`${targetTensor}.lora_b`);
+    pushU32(2);
+    pushU64(pair.rank);
+    pushU64(pair.outDim);
+    pushU32(GGML_TYPE_F32);
+    pushU64(dataOffset);
+    tensorPayloads.push(bBytes);
+    dataOffset += Math.ceil(bBytes.byteLength / ALIGNMENT) * ALIGNMENT;
+  }
+
+  padAlign();
+  for (const payload of tensorPayloads) {
+    push(payload);
+    padAlign();
+  }
+
+  const out = new Uint8Array(byteLen);
+  let pos = 0;
+  for (const c of chunks) {
+    out.set(c, pos);
+    pos += c.byteLength;
+  }
+  return out;
+}
+
+/**
+ * Ensures any supported LoRA format (GGUF, `.tar.gz` PEFT Safetensors, or raw Safetensors)
+ * is returned as a `llama.cpp` / `wllama`-compatible GGUF LoRA binary.
+ */
+export async function ensureGgufLoraBytes(
+  bytes: Uint8Array,
+  defaultAlpha = 16.0,
+  arch = "qwen2"
+): Promise<Uint8Array> {
+  if (bytes.byteLength >= 4 && bytes[0] === 0x47 && bytes[1] === 0x47 && bytes[2] === 0x55 && bytes[3] === 0x46) {
+    return bytes;
+  }
+  const parsed = await parseAnyLora(bytes, defaultAlpha);
+  return serializeParsedLoraToGguf(parsed, arch);
+}

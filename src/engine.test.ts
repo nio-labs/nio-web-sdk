@@ -195,10 +195,10 @@ test("parseAnyLora handles multi-MB .tar.gz without DecompressionStream deadlock
   assert.ok(parsed.pairs.get("blk.0.attn_q.weight"));
 });
 
-test("WasmSimdOptions forwards nCtx/nBatch, reports LoRA fallback on WASM, and honors AbortSignal", async () => {
+test("WasmSimdOptions forwards nCtx/nBatch, passes LoRA to wllama, and honors AbortSignal", async () => {
   const storage = new MemoryStorage();
   await storage.put("mink-xs-scout-135m-q4_k_m.gguf", new Uint8Array([1, 2, 3, 4]));
-  await storage.put("mink-lora-rust.gguf", new Uint8Array([5, 6, 7, 8]));
+  await storage.put("mink-lora-rust.gguf", new Uint8Array([0x47, 0x47, 0x55, 0x46, 3, 0, 0, 0]));
 
   let capturedConfig: Record<string, unknown> | undefined;
   let completionCalls = 0;
@@ -226,8 +226,10 @@ test("WasmSimdOptions forwards nCtx/nBatch, reports LoRA fallback on WASM, and h
   const loaded = await engine.load("mink-xs", "rust");
   assert.equal(capturedConfig?.n_ctx, 4096);
   assert.equal(capturedConfig?.n_batch, 256);
-  assert.equal(loaded.loraName, undefined);
-  assert.ok(loaded.loraFallbackReason?.includes("WASM SIMD"));
+  assert.ok(Array.isArray(capturedConfig?.lora_adapters));
+  assert.equal((capturedConfig?.lora_adapters as unknown[]).length, 1);
+  assert.equal(loaded.loraName, "mink-lora-rust.gguf");
+  assert.equal(loaded.loraFallbackReason, undefined);
 
   const ac = new AbortController();
   ac.abort();

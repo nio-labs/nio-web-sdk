@@ -4,6 +4,7 @@ import type {
   GenerateOpts,
   WebBackendKind,
 } from "./types.js";
+import { ensureGgufLoraBytes } from "./lora.js";
 
 /**
  * Minimal runtime adapter interface implemented by WASM SIMD (`wllama`) and WebGPU backends.
@@ -35,21 +36,8 @@ export interface WebInferenceBackend {
  */
 export interface WllamaLike {
   loadModel(blobs: Blob[], config?: Record<string, unknown>): Promise<void>;
-  createCompletion(
-    prompt: string,
-    opts: {
-      nPredict?: number;
-      useCache?: boolean;
-      abortSignal?: AbortSignal;
-      sampling?: {
-        temp?: number;
-        top_p?: number;
-        penalty_repeat?: number;
-        penalty_last_n?: number;
-      };
-      onNewToken?: (token: number, piece: Uint8Array, currentText: string) => void;
-    }
-  ): Promise<string>;
+  // Supports both @wllama/wllama v4.x (`createCompletion(options)`) and v2.x (`createCompletion(prompt, opts)`)
+  createCompletion(promptOrOptions: any, opts?: any): Promise<any>;
   exit(): Promise<void>;
 }
 
@@ -83,6 +71,7 @@ export class WasmSimdBackend implements WebInferenceBackend {
     await this.unload();
     const factory = this.options.wllamaFactory ?? (await defaultWllamaFactory());
     const wasmPaths = this.options.wasmPaths ?? {
+      default: "/wasm/wllama.wasm",
       "single-thread/wllama.wasm": "/wasm/single-thread/wllama.wasm",
       "multi-thread/wllama.wasm": "/wasm/multi-thread/wllama.wasm",
     };
@@ -96,11 +85,30 @@ export class WasmSimdBackend implements WebInferenceBackend {
       this.options.threads !== undefined
         ? Math.max(1, Math.floor(this.options.threads))
         : params.threads;
-    await wllama.loadModel([blob], {
+    const loadParams: Record<string, unknown> = {
       n_threads: threads,
       n_ctx: this.options.nCtx ?? 2048,
       n_batch: this.options.nBatch ?? 512,
-    });
+      n_gpu_layers: 0,
+    };
+    if (params.loraBytes && params.loraBytes.byteLength > 0) {
+      const ggufLora = await ensureGgufLoraBytes(params.loraBytes);
+      const loraBlob = new Blob([ggufLora as unknown as BlobPart], {
+        type: "application/octet-stream",
+      });
+      loadParams.lora_adapters = [{ blob: loraBlob, scale: 1.0 }];
+    }
+    try {
+      await wllama.loadModel([blob], loadParams);
+    } catch (err) {
+      if (loadParams.lora_adapters) {
+        console.warn("[WasmSimdBackend] LoRA load failed, retrying base model:", err);
+        delete loadParams.lora_adapters;
+        await wllama.loadModel([blob], loadParams);
+      } else {
+        throw err;
+      }
+    }
     this.instance = wllama;
   }
 
@@ -125,32 +133,57 @@ export class WasmSimdBackend implements WebInferenceBackend {
     let fullText = "";
     let firstToken = true;
     try {
-      await this.instance.createCompletion(prompt, {
-        nPredict: opts.maxTokens,
-        useCache: true,
-        abortSignal: internalAbort.signal,
-        sampling: {
-          temp: opts.temperature,
+      if (this.instance.createCompletion.length <= 1) {
+        // @wllama/wllama v4.x OAI-compatible single-argument API
+        await this.instance.createCompletion({
+          prompt,
+          stream: true,
+          max_tokens: opts.maxTokens,
+          temperature: opts.temperature,
           top_p: opts.topP,
-          penalty_repeat: opts.repeatPenalty ?? 1.12,
-          penalty_last_n: 64,
-        },
-        onNewToken: (_token, piece, currentText) => {
-          if (firstToken) {
-            firstToken = false;
-            opts.onStage?.("Streaming tokens...");
-          }
-          if (currentText.slice(-16).includes("<|im_end|>")) {
-            internalAbort.abort();
-            return;
-          }
-          const chunk = decoder.decode(piece, { stream: true });
-          if (chunk) {
-            fullText += chunk;
-            onToken(chunk);
-          }
-        },
-      });
+          stop: ["<|im_end|>"],
+          abortSignal: internalAbort.signal,
+          onData: (chunk: { choices?: Array<{ text?: string }> }) => {
+            const piece = chunk?.choices?.[0]?.text ?? "";
+            if (firstToken && piece) {
+              firstToken = false;
+              opts.onStage?.("Streaming tokens...");
+            }
+            if (piece) {
+              fullText += piece;
+              onToken(piece);
+            }
+          },
+        });
+      } else {
+        // @wllama/wllama v2.x legacy two-argument API
+        await this.instance.createCompletion(prompt, {
+          nPredict: opts.maxTokens,
+          useCache: true,
+          abortSignal: internalAbort.signal,
+          sampling: {
+            temp: opts.temperature,
+            top_p: opts.topP,
+            penalty_repeat: opts.repeatPenalty ?? 1.12,
+            penalty_last_n: 64,
+          },
+          onNewToken: (_token: number, piece: Uint8Array, currentText: string) => {
+            if (firstToken) {
+              firstToken = false;
+              opts.onStage?.("Streaming tokens...");
+            }
+            if (currentText.slice(-16).includes("<|im_end|>")) {
+              internalAbort.abort();
+              return;
+            }
+            const chunk = decoder.decode(piece, { stream: true });
+            if (chunk) {
+              fullText += chunk;
+              onToken(chunk);
+            }
+          },
+        });
+      }
     } catch (err) {
       if (!internalAbort.signal.aborted) {
         throw err;

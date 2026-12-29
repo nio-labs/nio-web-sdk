@@ -190,7 +190,8 @@ export class NioWebEngine implements NioEngine {
 
     const downloadedArtifacts: string[] = [];
     for (const art of entry.artifacts) {
-      if (await this.storage.has(art.filename)) {
+      const existing = await this.readStoredModel(art.filename);
+      if (existing.modelFile || existing.modelBytes) {
         downloadedArtifacts.push(art.id);
         continue;
       }
@@ -214,9 +215,9 @@ export class NioWebEngine implements NioEngine {
 
   private async readStoredModel(filename: string): Promise<{ modelFile?: File; modelBytes?: Uint8Array }> {
     const file = await this.storage.getFile?.(filename);
-    if (file) return { modelFile: file };
+    if (file && file.size > 0) return { modelFile: file };
     const bytes = await this.storage.get(filename);
-    if (bytes) return { modelBytes: bytes };
+    if (bytes && bytes.byteLength > 0) return { modelBytes: bytes };
     return {};
   }
 
@@ -226,7 +227,8 @@ export class NioWebEngine implements NioEngine {
     if (!entry) {
       throw new Error(`Unknown model tier '${tier}'`);
     }
-    const primary = entry.artifacts[0];
+    const primary =
+      entry.artifacts.find((a) => a.id.includes("builder")) ?? entry.artifacts[0];
     if (!primary) {
       throw new Error(`Tier '${tier}' has no primary model artifact`);
     }
@@ -279,13 +281,6 @@ export class NioWebEngine implements NioEngine {
       caps.crossOriginIsolated,
       caps.sharedArrayBuffer
     );
-
-    if (backend.kind === "wasm-simd" && loraBytes) {
-      loraFallbackReason =
-        "WASM SIMD backend does not support dynamic LoRA adapters yet; falling back to base model";
-      loraBytes = undefined;
-      loraName = undefined;
-    }
 
     await this.unload();
     await backend.load({
@@ -362,7 +357,8 @@ export class NioWebEngine implements NioEngine {
       }
     }
 
-    let systemPrompt = defaultSystemPromptForTier(this.loadedModel.tierId);
+    let systemPrompt =
+      opts?.systemPrompt?.trim() || defaultSystemPromptForTier(this.loadedModel.tierId);
 
     const useWeb = opts?.useWeb ?? true;
     const maxRetries = Math.max(1, Math.min(opts?.retries ?? 3, 10));
